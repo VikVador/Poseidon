@@ -15,12 +15,15 @@ import poseidon
 from poseidon.config import PATH_DIAGNOSTICS
 from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN
 from poseidon.data.dataset import PoseidonDataset
-from poseidon.diagnostics import SEASONS
+from poseidon.diagnostics import NAMES, SEASONS
 from poseidon.diagnostics.figures import (
+    channel,
+    depth_label,
+    levels_shown,
     plot_hypoxia,
+    plot_maps,
     plot_observations,
     plot_scores,
-    plot_states,
     save,
 )
 from poseidon.diagnostics.generate import generate, load_denoiser
@@ -165,7 +168,7 @@ def aggregate(checkpoint: str, config: dict, config_wandb: dict) -> None:
         for k, name in enumerate(names):
             for t, threshold in enumerate(THRESHOLDS):
                 tp, fp, fn, tn = counts[k, t].unbind(-1)
-                detection[f"{name}, {threshold:g} mmol/m3"] = {
+                detection[rf"{name}, {threshold:g} $\mathrm{{mmol\,m^{{-3}}}}$"] = {
                     "precision"         : (tp / (tp + fp)).numpy(),
                     "recall"            : (tp / (tp + fn)).numpy(),
                     "balanced accuracy" : (0.5 * (tp / (tp + fn) + tn / (tn + fp))).numpy(),
@@ -183,9 +186,13 @@ def aggregate(checkpoint: str, config: dict, config_wandb: dict) -> None:
         images[f"Posterior/Observations ({d})"] = wandb.Image(str(folder / f"observations_{d}.png"))
 
         x = dataset.unstandardize(torch.cat([states["x"][None], states["ensemble"]])).masked_fill(mask == 0, float("nan"))
-        maps = {"Simulation": x[0]} | {f"Member #{m + 1}": x[m + 1] for m in range(len(x) - 1)}
         for var in DATASET_VARIABLES:
-            save(plot_states(maps, var, title=f"{var} ({d})"), folder / f"members_{d}_{var}")
+            maps = {
+                depth_label(var, level): {"Simulation": x[0, channel(var, level)].numpy()}
+                | {f"Member #{m}": x[m, channel(var, level)].numpy() for m in range(1, len(x))}
+                for level in levels_shown(var)
+            }
+            save(plot_maps(maps, var, title=f"{NAMES[var]} ({d})"), folder / f"members_{d}_{var}")
             images[f"Posterior/Members {var} ({d})"] = wandb.Image(str(folder / f"members_{d}_{var}.png"))
 
     wandb.init(**config_wandb, name=f"{checkpoint.replace('/', '-')}-{folder.name}", job_type="diagnostics")

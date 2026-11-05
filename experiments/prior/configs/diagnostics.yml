@@ -13,6 +13,6 @@ Cluster:
 
 Prior:
     "members"    : [128]
-    "shown"      : [5]
+    "shown"      : [3]
     "steps"      : [256]
     "batch_size" : [16]

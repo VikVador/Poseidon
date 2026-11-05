@@ -4,6 +4,8 @@ __all__ = [
     "NAMES",
     "UNITS",
     "CMAPS",
+    "COLORS",
+    "GREY",
     "DEPTHS",
     "SEASONS",
 ]
@@ -28,16 +30,28 @@ UNITS = {
     "ssh"      : r"$\mathrm{m}$",
 }
 
+# Colormaps of the maps and colours of the lines of each variable, as in the paper
 CMAPS = {
-    "DOX"      : cmo.deep,
-    "CHL"      : cmo.algae,
-    "vosaline" : cmo.haline,
+    "DOX"      : cmo.haline,
+    "CHL"      : cmo.curl_r,
+    "vosaline" : cmo.balance,
     "votemper" : cmo.thermal,
-    "ssh"      : cmo.balance,
+    "ssh"      : cmo.diff,
 }
 
+COLORS = {
+    "DOX"      : "#0077B6",
+    "CHL"      : "#40C88C",
+    "vosaline" : "#BF3F64",
+    "votemper" : "#E67E22",
+    "ssh"      : "#9C7AFF",
+}
+
+# Colour of the references (prior, second set of days of the simulation)
+GREY = "#828181"
+
 # Depths [m] of the levels shown in the maps, the closest level being used
-DEPTHS = [0.3, 5, 10, 25, 50, 100]
+DEPTHS = [0.3, 10, 25, 50]
 
 # Months of each season
 SEASONS = {

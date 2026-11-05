@@ -13,8 +13,16 @@ import poseidon
 from poseidon.config import PATH_DIAGNOSTICS
 from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN
 from poseidon.data.dataset import PoseidonDataset
-from poseidon.diagnostics import SEASONS
-from poseidon.diagnostics.figures import plot_distances, plot_spectra, plot_states, save
+from poseidon.diagnostics import NAMES, SEASONS
+from poseidon.diagnostics.figures import (
+    channel,
+    depth_label,
+    levels_shown,
+    plot_distances,
+    plot_maps,
+    plot_spectra,
+    save,
+)
 from poseidon.diagnostics.generate import generate, load_denoiser
 from poseidon.diagnostics.metrics import wasserstein
 from poseidon.tools import freeze_modules, load_configuration
@@ -55,23 +63,43 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     x_a, x_b = x_true[: config_prior["members"]], x_true[config_prior["members"] :]
 
     images = {}
-    shown  = config_prior["shown"]
-    states = {f"Simulation ({d})": x for d, x in zip(dates[:shown], x_a[:shown], strict=True)}
-    states |= {f"Generated ({d})": x for d, x in zip(dates[:shown], x_gen[:shown], strict=True)}
+
+    # A few days of the simulation, one per season, next to states generated at their dates
+    shown      = config_prior["shown"]
+    days_shown = [dataset.dates[dataset.indices[0]][:4] + f"-{m:02d}-15" for m in (1, 4, 7, 10)]
+    x_shown    = torch.stack([dataset[dataset.dates.index(d)][0] for d in days_shown]).to(device)
+    x_shown    = dataset.unstandardize(x_shown).masked_fill(mask == 0, float("nan"))
+    g_shown    = generate(denoiser, [d for d in days_shown for _ in range(shown)], config_prior["steps"], config_prior["batch_size"])
+    g_shown    = dataset.unstandardize(g_shown).masked_fill(mask == 0, float("nan")).unflatten(0, (len(days_shown), shown))
+
     for var in DATASET_VARIABLES:
-        save(plot_states(states, var), folder / f"prior_{var}")
-        images[f"Prior/Samples {var}"] = wandb.Image(str(folder / f"prior_{var}.png"))
+        for level in levels_shown(var)[::2]:
+            c = channel(var, level)
+            maps = {
+                d: {"Simulation": x[c].cpu().numpy()} | {f"Generated #{i + 1}": g[i, c].cpu().numpy() for i in range(shown)}
+                for d, x, g in zip(days_shown, x_shown, g_shown, strict=True)
+            }
+            name = f"samples_{var}_{level}"
+            save(plot_maps(maps, var, title=f"{NAMES[var]} ({depth_label(var, level)})"), folder / name)
+            images[f"Prior/Samples {var} ({depth_label(var, level)})"] = wandb.Image(str(folder / f"{name}.png"))
 
     # Seasonal means of the generated states and of the days of the simulation, at the same dates
     months = torch.tensor([int(d[5:7]) for d in dates[: config_prior["members"]]])
-    maps   = {}
+    means  = {}
     for season, selected in SEASONS.items():
         keep = torch.isin(months, torch.tensor(selected)).to(device)
-        maps[f"{season.capitalize()} (simulation)"] = x_a[keep].mean(0)
-        maps[f"{season.capitalize()} (generated)"]  = x_gen[keep].mean(0)
+        means[season.capitalize()] = (x_a[keep].mean(0), x_gen[keep].mean(0))
+
     for var in DATASET_VARIABLES:
-        save(plot_states(maps, var, title=f"{var} (seasonal means)"), folder / f"means_{var}")
-        images[f"Prior/Seasonal means {var}"] = wandb.Image(str(folder / f"means_{var}.png"))
+        for level in levels_shown(var)[::2]:
+            c = channel(var, level)
+            maps = {
+                season: {"Simulation": a[c].cpu().numpy(), "Generated": g[c].cpu().numpy()}
+                for season, (a, g) in means.items()
+            }
+            name = f"means_{var}_{level}"
+            save(plot_maps(maps, var, title=f"{NAMES[var]}, seasonal means ({depth_label(var, level)})"), folder / name)
+            images[f"Prior/Seasonal means {var} ({depth_label(var, level)})"] = wandb.Image(str(folder / f"{name}.png"))
 
     # The distance between two sets of days of the simulation is the target, that of the generated states the error
     distances = {
