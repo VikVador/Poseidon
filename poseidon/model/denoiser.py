@@ -74,6 +74,23 @@ class LogitSchedule(Schedule):
         return (t - self.eps) / (1 - 2 * self.eps)
 
 
+class Float32Linear(nn.Linear):
+    r"""Creates a linear layer computed in float32, even under autocast."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        r"""Apply the layer in float32.
+
+        Arguments:
+            x : Inputs (*, C_i).
+
+        Returns:
+            y : Outputs (*, C_o), in float32.
+        """
+
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return super().forward(x.float())
+
+
 class Backbone(nn.Module):
     r"""Creates the network of the denoiser, a ViT modulated by the noise level and given the sin/cos mesh.
 
@@ -103,6 +120,11 @@ class Backbone(nn.Module):
             spatial=2,
             **config_vit,
         )
+
+        # A small noise on states of order 1 is lost in bfloat16, so the states enter the tokens in float32, which
+        # then keep a residual stream in float32
+        in_proj = self.vit.in_proj
+        self.vit.in_proj = Float32Linear(in_proj.in_features, in_proj.out_features)
 
     def forward(self, x_t: Tensor, c_time: Tensor) -> Tensor:
         r"""Predict the preconditioned output of the denoiser.

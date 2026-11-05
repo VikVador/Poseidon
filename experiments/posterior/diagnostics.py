@@ -90,7 +90,7 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
         days       : Indices of the days of the split.
     """
 
-    device   = torch.device("cuda")
+    device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     denoiser = load_denoiser(checkpoint, device)
     dataset  = PoseidonDataset(config["split"])
     A        = SatelliteObservation(OBSERVATIONS, full=config["full"]).to(device)

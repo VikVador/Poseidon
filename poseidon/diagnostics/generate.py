@@ -21,16 +21,19 @@ from poseidon.data import C, X, Y
 from poseidon.model import create_denoiser
 
 
-def load_denoiser(checkpoint: str, device: torch.device | str = "cuda") -> KarrasDenoiser:
+def load_denoiser(checkpoint: str, device: torch.device | str | None = None) -> KarrasDenoiser:
     r"""Load a denoiser, frozen, from a checkpoint.
 
     Arguments:
         checkpoint : Folder of the checkpoint in PATH_MODELS, e.g. 'PRIOR_hc1024_hb16_ps4__ABCD/ema'.
-        device     : Target device.
+        device     : Target device, the GPU if there is one when None.
 
     Returns:
         denoiser : Denoiser in evaluation mode, without gradients for its weights.
     """
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     config = OmegaConf.to_container(load_config(PATH_MODELS / checkpoint))
     denoiser = load_weights(
