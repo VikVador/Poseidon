@@ -13,14 +13,16 @@ from pathlib import Path
 import poseidon
 
 from poseidon.config import PATH_DIAGNOSTICS
-from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN
+from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN, Z
 from poseidon.data.dataset import PoseidonDataset
+from poseidon.data.weights import get_coordinates
 from poseidon.diagnostics import NAMES, SEASONS
 from poseidon.diagnostics.figures import (
     channel,
     depth_label,
     levels_shown,
     plot_hypoxia,
+    plot_hypoxia_maps,
     plot_maps,
     plot_observations,
     plot_scores,
@@ -38,8 +40,9 @@ from poseidon.tools import freeze_modules, load_configuration
 
 # fmt: off
 #
-# Detection thresholds of the hypoxia [mmol/m3]
-THRESHOLDS = [63.0, 80.0]
+# Detection thresholds of the hypoxia [mmol/m3], and depth [m] down to which the maps search the columns for hypoxia
+THRESHOLDS    = [63.0, 80.0]
+DEPTH_HYPOXIA = 25.0
 
 
 def get_folder(checkpoint: str, config: dict) -> Path:
@@ -83,6 +86,10 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
     A        = SatelliteObservation(OBSERVATIONS, full=config["full"]).to(device)
     mask     = dataset.mask.to(device)
     folder   = get_folder(checkpoint, config)
+    levels   = int((get_coordinates()[2] <= DEPTH_HYPOXIA).sum())
+
+    # Hypoxia is searched on the shelf only, the columns reaching the deepest level being in the suboxic open sea
+    shelf = mask[CHANNELS_OXYGEN] * (mask[CHANNELS_OXYGEN][-1] == 0)
 
     for i in days:
         start = time.time()
@@ -99,7 +106,7 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
         # Scores in physical units, chlorophyll included
         x_phy, ensemble_phy, prior = dataset.unstandardize(x), dataset.unstandardize(ensemble), dataset.unstandardize(prior)
         scores = [ensemble_scores(x_phy, e, mask) for e in (ensemble_phy, prior)]
-        hypoxia = [hypoxia_counts(x_phy[CHANNELS_OXYGEN], e[:, CHANNELS_OXYGEN], mask[CHANNELS_OXYGEN], THRESHOLDS) for e in (ensemble_phy, prior)]
+        hypoxia = [hypoxia_counts(x_phy[CHANNELS_OXYGEN], e[:, CHANNELS_OXYGEN], shelf, THRESHOLDS, levels) for e in (ensemble_phy, prior)]
 
         (folder / "days").mkdir(parents=True, exist_ok=True)
         torch.save({
@@ -174,8 +181,25 @@ def aggregate(checkpoint: str, config: dict, config_wandb: dict) -> None:
                     "balanced accuracy" : (0.5 * (tp / (tp + fn) + tn / (tn + fp))).numpy(),
                 }
         np.savez(folder / "hypoxia.npz", **{f"{n}|{m}": v for n, s in detection.items() for m, v in s.items()})
-        save(plot_hypoxia(detection, title=f"June to September ({summer.sum()} days)"), folder / "hypoxia")
+        save(plot_hypoxia(detection, title=f"June to September, shelf ({summer.sum()} days)"), folder / "hypoxia")
         images["Posterior/Hypoxia"] = wandb.Image(str(folder / "hypoxia.png"))
+
+        # Where hypoxia occurs in the upper water column each month, and how precisely the members find it there
+        for t, threshold in enumerate(THRESHOLDS):
+            density, precision = {}, {}
+            for month in (6, 7, 8, 9):
+                keep = [d for d, m in zip(days, months, strict=True) if m == month]
+                if not keep:
+                    continue
+                truth    = torch.stack([d["truth"][t] for d in keep]).float()
+                detected = torch.stack([d["detected"][0, t] for d in keep])
+                name     = Date(2000, month, 1).strftime("%B")
+                outside  = (mask[0] == 0) | (mask[Z - 1] == 1)
+                density[name]   = (100 * truth.mean(0)).masked_fill(outside, float("nan")).numpy()
+                precision[name] = ((detected * truth).sum(0) / detected.sum(0)).masked_fill(outside, float("nan")).numpy()
+            name = f"hypoxia_maps_{threshold:g}"
+            save(plot_hypoxia_maps(density, precision, title=rf"Hypoxia on the shelf above {DEPTH_HYPOXIA:g} m (threshold {threshold:g} $\mathrm{{mmol\,m^{{-3}}}}$)"), folder / name)
+            images[f"Posterior/Hypoxia maps ({threshold:g})"] = wandb.Image(str(folder / f"{name}.png"))
 
     # Observations and members of the days kept for the maps
     A = SatelliteObservation(OBSERVATIONS, full=config["full"])

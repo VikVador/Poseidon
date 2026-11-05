@@ -42,6 +42,7 @@ def hypoxia_counts(
     ensemble: Tensor,
     mask: Tensor,
     thresholds: list[float],
+    levels: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     r"""Count the hypoxic voxels detected by each member of an ensemble, at each level.
 
@@ -50,11 +51,12 @@ def hypoxia_counts(
         ensemble   : Oxygen of the members (N, Z, Y, X) [mmol/m3].
         mask       : Land/sea mask (Z, Y, X).
         thresholds : Detection thresholds [mmol/m3], the oxygen below a threshold being hypoxic.
+        levels     : Number of upper levels in which each column is searched for hypoxia, all of them if None.
 
     Returns:
         counts   : True positives, false positives, false negatives and true negatives of the members (T, Z, 4).
-        detected : Fraction of members finding hypoxia at any level of each column (T, Y, X).
-        truth    : Whether the truth is hypoxic at any level of each column (T, Y, X).
+        detected : Fraction of members finding hypoxia in the upper levels of each column (T, Y, X).
+        truth    : Whether the truth is hypoxic in the upper levels of each column (T, Y, X).
     """
 
     sea = mask.bool()
@@ -72,8 +74,8 @@ def hypoxia_counts(
                 dim=-1,
             )
         )
-        detected.append(pred.any(1).float().mean(0))
-        truth.append(true.any(0))
+        detected.append(pred[:, :levels].any(1).float().mean(0))
+        truth.append(true[:levels].any(0))
 
     return torch.stack(counts), torch.stack(detected), torch.stack(truth)
 

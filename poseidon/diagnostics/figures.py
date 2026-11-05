@@ -3,19 +3,21 @@ r"""Figures of the states and of the diagnostics."""
 __all__ = [
     "channel",
     "color_limits",
-    "plot_distances",
-    "plot_hypoxia",
-    "plot_observations",
-    "plot_scores",
     "depth_label",
     "levels_shown",
+    "plot_distances",
+    "plot_hypoxia",
+    "plot_hypoxia_maps",
     "plot_maps",
+    "plot_observations",
+    "plot_scores",
     "plot_spectra",
     "save",
 ]
 
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
+import cmocean.cm as cmo
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -333,6 +335,53 @@ def plot_observations(fields: dict[str, Tensor], title: str | None = None) -> pl
         _map(ax, latitudes=c == 0, longitudes=True)
         ax.set_title(f"{NAMES[var]} ({field.shape[0]} × {field.shape[1]})")
         _colorbar(figure, image, [ax], field, f"[{UNITS[var]}]")
+
+    if title is not None:
+        figure.suptitle(title, fontsize=11)
+
+    return figure
+
+
+def plot_hypoxia_maps(
+    density: dict[str, np.ndarray],
+    precision: dict[str, np.ndarray],
+    title: str | None = None,
+) -> plt.Figure:
+    r"""Plot where hypoxia occurs, and the precision of its detection, one column per month.
+
+    Arguments:
+        density   : Percentage of the days with hypoxia in each column of the truth (Y, X), keyed by month.
+        precision : Fraction of the detections of the members that are true in each column (Y, X), keyed by month.
+        title     : Title of the figure.
+
+    Returns:
+        figure : Two rows of maps, the density of the truth and the precision of the detections.
+    """
+
+    latitude, longitude, _ = get_coordinates()
+    rows = {
+        r"Hypoxia density [$\%$]": (density, cmo.amp, Normalize(0, 100)),
+        r"Precision [$-$]": (precision, "viridis", Normalize(0, 1)),
+    }
+
+    figure, axes = _maps(len(rows), len(density))
+    for r, (label, (fields, cmap, norm)) in enumerate(rows.items()):
+        for c, (month, field) in enumerate(fields.items()):
+            ax = axes[r, c]
+            image = ax.pcolormesh(
+                longitude,
+                latitude,
+                np.ma.masked_invalid(field),
+                cmap=cmap,
+                norm=norm,
+                shading="auto",
+                rasterized=True,
+                transform=ccrs.PlateCarree(),
+            )
+            _map(ax, latitudes=c == 0, longitudes=r == len(rows) - 1)
+            if r == 0:
+                ax.set_title(month)
+        _colorbar(figure, image, axes[r, :].tolist(), np.stack(list(fields.values())), label)
 
     if title is not None:
         figure.suptitle(title, fontsize=11)
