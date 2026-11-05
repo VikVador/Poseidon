@@ -5,6 +5,7 @@ import torch
 
 from poseidon.data import DATASET_DATES_EXCLUDED, C, X, Y
 from poseidon.data.dataset import PoseidonDataset, get_dates, untransform
+from poseidon.data.weights import get_weights_date
 
 
 def test_untransform_typical() -> None:
@@ -38,3 +39,22 @@ def test_dataset_typical() -> None:
     assert x.shape == (C, Y, X) and date == "2018-01-01"
     assert torch.all(x[~sea] == 0) and not torch.isnan(x).any()
     assert torch.allclose(dataset.standardize(raw)[sea], x[sea])
+
+
+def test_get_weights_date_typical() -> None:
+    r"""Determines if the dates are encoded on the unit circle, half a year apart being opposite."""
+
+    date = get_weights_date(["2019-01-01", "2019-07-02"])
+
+    assert date.shape == (2, 2)
+    assert torch.allclose(date.norm(dim=-1), torch.ones(2))
+    assert torch.allclose(date[0], -date[1], atol=0.02)
+
+
+def test_get_weights_date_edge() -> None:
+    r"""Determines if the last day of a leap year stays just before the first day of the next one."""
+
+    last, first = get_weights_date(["2020-12-31", "2021-01-01"])
+
+    assert torch.allclose(last, torch.tensor([0.0, 1.0]), atol=1e-6)
+    assert (last - first).norm() < 0.02

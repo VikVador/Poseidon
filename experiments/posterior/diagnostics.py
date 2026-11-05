@@ -2,6 +2,7 @@ r"""Sample the posterior p(x | y, d) of the states given idealized satellite obs
 
 import argparse
 import numpy as np
+import time
 import torch
 import wandb
 
@@ -81,6 +82,7 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
     folder   = get_folder(checkpoint, config)
 
     for i in days:
+        start = time.time()
         x, d = dataset[i]
         x = x.to(device)
 
@@ -107,6 +109,8 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
             "truth"       : hypoxia[0][2].cpu(),
             "mixed_layer" : load_mixed_layer(d, mask[0].cpu()),
         }, folder / "days" / f"{d}.pt")
+
+        print(f"{d} | {time.time() - start:.0f} s | {torch.cuda.max_memory_allocated() / 1e9 if device.type == 'cuda' else 0:.1f} GB", flush=True)
 
         # A few days keep their observations and members, for the maps
         if i in config["shown"]:

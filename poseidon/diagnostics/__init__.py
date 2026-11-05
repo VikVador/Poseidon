@@ -29,7 +29,7 @@ UNITS = {
 }
 
 CMAPS = {
-    "DOX"      : cmo.oxy,
+    "DOX"      : cmo.deep,
     "CHL"      : cmo.algae,
     "vosaline" : cmo.haline,
     "votemper" : cmo.thermal,
