@@ -21,9 +21,10 @@ import cmocean.cm as cmo
 import matplotlib.pyplot as plt
 import numpy as np
 
+from cartopy.mpl.ticker import LatitudeFormatter, LongitudeFormatter
 from matplotlib.colors import LogNorm, Normalize, TwoSlopeNorm
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FormatStrFormatter, LogFormatter
+from matplotlib.ticker import FormatStrFormatter, NullFormatter
 from pathlib import Path
 from torch import Tensor
 
@@ -166,9 +167,10 @@ def _colorbar(
         colorbar.set_ticks([norm.vmin, norm.vcenter, norm.vmax])
         colorbar.ax.yaxis.set_major_formatter(FormatStrFormatter("%.1f"))
     elif isinstance(norm, LogNorm):
-        formatter = LogFormatter(labelOnlyBase=False, minor_thresholds=(2, 1))
-        colorbar.ax.yaxis.set_major_formatter(formatter)
-        colorbar.ax.yaxis.set_minor_formatter(formatter)
+        ticks = [t for t in (0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30) if norm.vmin <= t <= norm.vmax]
+        colorbar.set_ticks(ticks)
+        colorbar.ax.yaxis.set_major_formatter(FormatStrFormatter("%g"))
+        colorbar.ax.yaxis.set_minor_formatter(NullFormatter())
 
 
 def _map(ax: plt.Axes, latitudes: bool, longitudes: bool) -> None:
@@ -191,13 +193,13 @@ def _map(ax: plt.Axes, latitudes: bool, longitudes: bool) -> None:
     gridlines.left_labels, gridlines.bottom_labels = latitudes, longitudes
     gridlines.xlocator = plt.FixedLocator([29, 31, 33])
     gridlines.ylocator = plt.FixedLocator([44, 45, 46])
-    gridlines.xformatter = FormatStrFormatter("%g")
-    gridlines.yformatter = FormatStrFormatter("%g")
+    gridlines.xformatter = LongitudeFormatter(number_format="g")
+    gridlines.yformatter = LatitudeFormatter(number_format="g")
     gridlines.xlabel_style = gridlines.ylabel_style = {"size": 9}
 
 
 def _maps(rows: int, columns: int) -> tuple[plt.Figure, np.ndarray]:
-    r"""Create a grid of maps, with the coordinates labelled once.
+    r"""Create a grid of maps.
 
     Arguments:
         rows    : Number of rows.
@@ -215,8 +217,6 @@ def _maps(rows: int, columns: int) -> tuple[plt.Figure, np.ndarray]:
         subplot_kw={"projection": ccrs.PlateCarree()},
         squeeze=False,
     )
-    figure.supxlabel(r"Longitude [$^\circ$E]", fontsize=10)
-    figure.supylabel(r"Latitude [$^\circ$N]", fontsize=10)
 
     return figure, axes
 
@@ -260,7 +260,11 @@ def plot_maps(
             if r == 0:
                 ax.set_title(columns[c])
 
-        _colorbar(figure, image, axes[r, :].tolist(), fields, f"{row} [{UNITS[var]}]")
+        # The label of the row (a date or a depth) is written on its left, the colorbar keeping the unit
+        axes[r, 0].annotate(
+            row, xy=(-0.24, 0.5), xycoords="axes fraction", rotation=90, ha="center", va="center"
+        )
+        _colorbar(figure, image, axes[r, :].tolist(), fields, f"[{UNITS[var]}]")
 
     figure.suptitle(title or NAMES[var], fontsize=11)
 
