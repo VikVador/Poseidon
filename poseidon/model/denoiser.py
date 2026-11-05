@@ -92,10 +92,10 @@ class Float32Linear(nn.Linear):
 
 
 class Backbone(nn.Module):
-    r"""Creates the network of the denoiser, a ViT modulated by the noise level and given the sin/cos mesh.
+    r"""Creates the network of the denoiser, a ViT modulated by the noise level and the date, given the sin/cos mesh.
 
     Arguments:
-        mod_features : Number of features D of the noise level embedding.
+        mod_features : Number of features D of the embeddings of the noise level and of the date.
         config_vit   : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
     """
 
@@ -108,6 +108,12 @@ class Backbone(nn.Module):
         self.embedding = nn.Sequential(
             SineEncoding(mod_features, omega=1e3),
             nn.Linear(mod_features, mod_features),
+            nn.SiLU(),
+            nn.Linear(mod_features, mod_features),
+        )
+
+        self.embedding_date = nn.Sequential(
+            nn.Linear(2, mod_features),
             nn.SiLU(),
             nn.Linear(mod_features, mod_features),
         )
@@ -126,20 +132,22 @@ class Backbone(nn.Module):
         in_proj = self.vit.in_proj
         self.vit.in_proj = Float32Linear(in_proj.in_features, in_proj.out_features)
 
-    def forward(self, x_t: Tensor, c_time: Tensor) -> Tensor:
+    def forward(self, x_t: Tensor, c_time: Tensor, date: Tensor) -> Tensor:
         r"""Predict the preconditioned output of the denoiser.
 
         Arguments:
             x_t    : Scaled noisy states (B, C, Y, X).
             c_time : Log noise levels log(σ/α), with shape () or (B,).
+            date   : Sin/cos of the progress of the year of the states (B, 2).
 
         Returns:
             y : Output (B, C, Y, X).
         """
 
         mesh = self.mesh.expand(len(x_t), *self.mesh.shape).to(x_t)
+        mod = self.embedding(c_time) + self.embedding_date(date.to(x_t))
 
-        return self.vit(x_t, self.embedding(c_time), cond=mesh)
+        return self.vit(x_t, mod, cond=mesh)
 
 
 def create_denoiser(
@@ -157,7 +165,7 @@ def create_denoiser(
         config_backbone : Keyword arguments of the Backbone.
 
     Returns:
-        denoiser : Denoiser D(x_t, t) ≈ E[x | x_t].
+        denoiser : Denoiser D(x_t, t, date) ≈ E[x | x_t, date].
     """
 
     schedule = LogitSchedule(sigma_min=sigma_min, sigma_max=sigma_max, rho=rho)
@@ -170,6 +178,7 @@ def loss_denoiser(
     x: Tensor,
     weights: Tensor,
     t: Tensor | None = None,
+    **kwargs: Any,
 ) -> Tensor:
     r"""Compute the weighted denoising loss of EDM over the sea pixels.
 
@@ -178,6 +187,7 @@ def loss_denoiser(
         x        : Clean standardized states (B, C, Y, X), 0 on land.
         weights  : Weights of each pixel (C, Y, X), 0 on land and summing to 1.
         t        : Times (B,), uniform in [0, 1] if None.
+        kwargs   : Conditioning of the denoiser, e.g. the date.
 
     Returns:
         loss : Mean over the batch of the weighted squared errors, in units of the noise-free output.
@@ -191,7 +201,7 @@ def loss_denoiser(
     x_t = x + sigma_t * torch.randn_like(x)
 
     # The weight λ(σ) = 1 + 1/σ² gives each noise level an error of the order of 1
-    x_hat = denoiser(x_t, t).mean.float()
+    x_hat = denoiser(x_t, t, **kwargs).mean.float()
     error = (1 + 1 / sigma_t**2) * (x_hat - x) ** 2
 
     return (weights * error).sum((-3, -2, -1)).mean()

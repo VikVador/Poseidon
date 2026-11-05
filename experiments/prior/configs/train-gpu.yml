@@ -5,12 +5,12 @@ WandB:
 
 Cluster:
     "account"       : ["bsmfc"]
-    "partition"     : ["ia"]
+    "partition"     : ["gpu"]
     "time"          : ["48:00:00"]
-    "nodes"         : [1]
-    "cpus-per-node" : [64]
-    "gpus-per-node" : [8]
-    "ram-per-node"  : ["1000GB"]
+    "nodes"         : [4]
+    "cpus-per-node" : [32]
+    "gpus-per-node" : [4]
+    "ram-per-node"  : ["240GB"]
     "restarts"      : [3]
 
 State:

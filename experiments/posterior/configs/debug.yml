@@ -4,13 +4,6 @@ WandB:
     "mode"    : ["online"]
 
 Cluster:
-    "prior":
-        "account"   : ["bsmfc"]
-        "partition" : ["debug-gpu"]
-        "time"      : ["00:30:00"]
-        "cpus"      : [8]
-        "gpus"      : [1]
-        "ram"       : ["60GB"]
     "posterior":
         "account"   : ["bsmfc"]
         "partition" : ["debug-gpu"]

@@ -2,6 +2,7 @@ r"""Spatial mask, mesh, coordinates, statistics and loss weights of the northwes
 
 __all__ = [
     "get_coordinates",
+    "get_weights_date",
     "get_weights_mask",
     "get_weights_mesh",
     "get_weights_stats",
@@ -12,6 +13,8 @@ import numpy as np
 import torch
 import xarray as xr
 
+from collections.abc import Sequence
+from datetime import date as Date
 from torch import Tensor
 
 from poseidon.config import PATH_MASK, PATH_STATS
@@ -86,6 +89,27 @@ def get_coordinates() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     mask = _mask_dataarray()
 
     return mask.latitude.values, mask.longitude.values, mask.level.values
+
+
+def get_weights_date(
+    dates: Sequence[str],
+    *,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    r"""Encode the progress of the year of dates with sin/cos.
+
+    Arguments:
+        dates  : Date strings 'YYYY-MM-DD' (B,).
+        device : Target device ("cpu" or "cuda").
+
+    Returns:
+        date : Sine and cosine of the progress of the year (B, 2).
+    """
+
+    progress = torch.tensor([Date.fromisoformat(d).timetuple().tm_yday / 366 for d in dates])
+    angle = 2 * torch.pi * progress
+
+    return torch.stack([angle.sin(), angle.cos()], dim=-1).to(device)
 
 
 def get_weights_mask(

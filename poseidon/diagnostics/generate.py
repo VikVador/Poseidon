@@ -18,6 +18,7 @@ from torch import Tensor
 
 from poseidon.config import PATH_MODELS
 from poseidon.data import C, X, Y
+from poseidon.data.weights import get_weights_date
 from poseidon.model import create_denoiser
 
 
@@ -45,7 +46,7 @@ def load_denoiser(checkpoint: str, device: torch.device | str | None = None) -> 
 
 def generate(
     denoiser: KarrasDenoiser,
-    members: int,
+    dates: list[str],
     steps: int = 256,
     batch_size: int = 16,
     y: Tensor | None = None,
@@ -53,11 +54,11 @@ def generate(
     iterations: int = 1,
     order: int = 3,
 ) -> Tensor:
-    r"""Generate states from the prior p(x), or from the posterior p(x | y) with MMPS.
+    r"""Generate states from the prior p(x | d), or from the posterior p(x | y, d) with MMPS.
 
     Arguments:
         denoiser   : Denoiser of the states.
-        members    : Number of states to generate.
+        dates      : Date string 'YYYY-MM-DD' of each state to generate, one state per date.
         steps      : Number of steps of the Adams-Bashforth sampler.
         batch_size : Number of states generated at once.
         y          : Whitened observations (D,), None for the prior.
@@ -66,7 +67,7 @@ def generate(
         order      : Order of the Adams-Bashforth sampler.
 
     Returns:
-        x : Standardized states (members, C, Y, X), in float32 on the device of the denoiser.
+        x : Standardized states (len(dates), C, Y, X), in float32 on the device of the denoiser.
     """
 
     # Security
@@ -81,9 +82,10 @@ def generate(
     sampler = zABSampler(denoiser, order=order, steps=steps, silent=True)
 
     states = []
-    for start in range(0, members, batch_size):
-        x1 = sampler.init((min(batch_size, members - start), C, Y, X), device=device)
+    for start in range(0, len(dates), batch_size):
+        date = get_weights_date(dates[start : start + batch_size], device=device)
+        x1 = sampler.init((len(date), C, Y, X), device=device)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-            states.append(sampler(x1).float())
+            states.append(sampler(x1, date=date).float())
 
     return torch.cat(states)

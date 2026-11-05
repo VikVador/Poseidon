@@ -12,7 +12,7 @@ Cluster:
     "ram"       : ["60GB"]
 
 Prior:
-    "members"    : [64]
+    "members"    : [128]
     "shown"      : [5]
     "steps"      : [256]
     "batch_size" : [16]

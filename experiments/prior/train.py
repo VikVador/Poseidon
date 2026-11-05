@@ -1,4 +1,4 @@
-r"""Launch the training of the diffusion prior p(x) of the daily states of the northwestern shelf."""
+r"""Launch the training of the diffusion prior p(x | d) of the daily states of the northwestern shelf."""
 
 import argparse
 import atexit
@@ -28,7 +28,7 @@ import poseidon
 from poseidon.config import PATH_DAYS, PATH_MODELS
 from poseidon.data.dataloader import get_dataloaders
 from poseidon.data.dataset import SPLITS
-from poseidon.data.weights import get_weights_loss
+from poseidon.data.weights import get_weights_date, get_weights_loss
 from poseidon.model import create_denoiser, loss_denoiser
 from poseidon.tools import (
     generate_run_name,
@@ -65,11 +65,12 @@ def copy_days(cache: str | None, local_rank: int, is_distributed: bool) -> Path:
         atexit.register(shutil.rmtree, path, ignore_errors=True)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         path.mkdir(parents=True, exist_ok=True)
-        for split in SPLITS:
-            for suffix in (".json", ".npy"):
-                source, target = PATH_DAYS / f"{split}{suffix}", path / f"{split}{suffix}"
-                if not target.exists() or target.stat().st_size != source.stat().st_size:
-                    shutil.copyfile(source, target)
+        # The days of the test are never read during the training, only their dates
+        files = [f"{split}.json" for split in SPLITS] + ["training.npy", "validation.npy"]
+        for file in files:
+            source, target = PATH_DAYS / file, path / file
+            if not target.exists() or target.stat().st_size != source.stat().st_size:
+                shutil.copyfile(source, target)
 
     if is_distributed:
         dist.barrier()
@@ -99,11 +100,12 @@ def forward_loss(
         loss : Denoising loss.
     """
 
-    x = batch[0].to(device, non_blocking=True)
+    x    = batch[0].to(device, non_blocking=True)
+    date = get_weights_date(batch[1], device=device)
 
     # The noisy states and the loss stay in float32, only the network runs in the chosen precision
     with torch.amp.autocast(device_type=device.type, dtype=precision, enabled=precision != torch.float32):
-        return model(x, weights, t)
+        return model(x, weights, t, date)
 
 
 class LossModule(torch.nn.Module):
@@ -117,18 +119,19 @@ class LossModule(torch.nn.Module):
         super().__init__()
         self.denoiser = denoiser
 
-    def forward(self, x: Tensor, weights: Tensor, t: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor, weights: Tensor, t: Tensor | None, date: Tensor) -> Tensor:
         r"""Compute the denoising loss.
 
         Arguments:
             x       : Clean standardized states (B, C, Y, X).
             weights : Weight of each pixel in the loss (C, Y, X).
             t       : Times of the noise levels (B,), uniform if None.
+            date    : Sin/cos of the progress of the year of the states (B, 2).
 
         Returns:
             loss : Denoising loss.
         """
-        return loss_denoiser(self.denoiser, x, weights, t)
+        return loss_denoiser(self.denoiser, x, weights, t, date=date)
 
 
 def training(

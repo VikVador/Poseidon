@@ -1,4 +1,4 @@
-r"""Sample the posterior p(x | y) of the states given idealized satellite observations, and measure its skill."""
+r"""Sample the posterior p(x | y, d) of the states given idealized satellite observations, and measure its skill."""
 
 import argparse
 import numpy as np
@@ -64,25 +64,8 @@ def get_days(config: dict) -> list[int]:
     return list(range(0, len(PoseidonDataset(config["split"])), config["stride"]))
 
 
-def sample_prior(checkpoint: str, config: dict) -> None:
-    r"""Generate the ensemble of the prior p(x), the same for every day since the prior has no date.
-
-    Arguments:
-        checkpoint : Folder of the checkpoint in PATH_MODELS.
-        config     : Evaluation configuration.
-    """
-
-    torch.manual_seed(0)
-    denoiser = load_denoiser(checkpoint)
-    x = generate(denoiser, config["members"], config["steps"], config["batch_size"])
-
-    folder = get_folder(checkpoint, config)
-    folder.mkdir(parents=True, exist_ok=True)
-    torch.save(x.cpu(), folder / "prior.pt")
-
-
 def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
-    r"""Generate the posterior ensemble of each day from its observations, and save its scores and those of the prior.
+    r"""Generate the posterior p(x | y, d) and prior p(x | d) ensembles of each day, and save their scores.
 
     Arguments:
         checkpoint : Folder of the checkpoint in PATH_MODELS.
@@ -96,7 +79,6 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
     A        = SatelliteObservation(OBSERVATIONS, full=config["full"]).to(device)
     mask     = dataset.mask.to(device)
     folder   = get_folder(checkpoint, config)
-    prior    = dataset.unstandardize(torch.load(folder / "prior.pt").to(device))
 
     for i in days:
         x, d = dataset[i]
@@ -104,13 +86,13 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
 
         # The noise of the observations and of the sampler depends on the day only
         torch.manual_seed(i)
-        y = A.observe(x[None])[0]
-        ensemble = generate(
-            denoiser, config["members"], config["steps"], config["batch_size"], y=y, A=A, iterations=config["iterations"]
-        )
+        y        = A.observe(x[None])[0]
+        dates    = [d] * config["members"]
+        ensemble = generate(denoiser, dates, config["steps"], config["batch_size"], y=y, A=A, iterations=config["iterations"])
+        prior    = generate(denoiser, dates, config["steps"], config["batch_size"])
 
         # Scores in physical units, chlorophyll included
-        x_phy, ensemble_phy = dataset.unstandardize(x), dataset.unstandardize(ensemble)
+        x_phy, ensemble_phy, prior = dataset.unstandardize(x), dataset.unstandardize(ensemble), dataset.unstandardize(prior)
         scores = [ensemble_scores(x_phy, e, mask) for e in (ensemble_phy, prior)]
         hypoxia = [hypoxia_counts(x_phy[CHANNELS_OXYGEN], e[:, CHANNELS_OXYGEN], mask[CHANNELS_OXYGEN], THRESHOLDS) for e in (ensemble_phy, prior)]
 
@@ -220,12 +202,6 @@ if __name__ == "__main__":
     days    = get_days(config["Evaluation"])
     chunks  = [days[i : i + config["Evaluation"]["days_per_job"]] for i in range(0, len(days), config["Evaluation"]["days_per_job"])]
 
-    @job(**cluster["prior"])
-    def prior() -> None:
-        r"""Generate the ensemble of the prior."""
-        sample_prior(args.checkpoint, config["Evaluation"])
-
-    @after(prior)
     @job(array=len(chunks), **cluster["posterior"])
     def posterior(i: int) -> None:
         r"""Generate the posterior ensembles of the i-th chunk of days."""

@@ -1,4 +1,4 @@
-r"""Generate states from the diffusion prior p(x), compare them with states of the simulation and log the figures to WandB."""
+r"""Generate states from the diffusion prior p(x | d), compare them with states of the simulation and log the figures to WandB."""
 
 import argparse
 import numpy as np
@@ -13,6 +13,7 @@ import poseidon
 from poseidon.config import PATH_DIAGNOSTICS
 from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN
 from poseidon.data.dataset import PoseidonDataset
+from poseidon.diagnostics import SEASONS
 from poseidon.diagnostics.figures import plot_distances, plot_spectra, plot_states, save
 from poseidon.diagnostics.generate import generate, load_denoiser
 from poseidon.diagnostics.metrics import wasserstein
@@ -41,8 +42,9 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     x_true    = torch.stack([dataset[i][0] for i in days]).to(device)
     dates     = [dataset[i][1] for i in days]
 
+    # Each generated state shares the date of a day of the first set, so that both sample p(x | d) at the same dates
     torch.manual_seed(0)
-    x_gen = generate(denoiser, config_prior["members"], config_prior["steps"], config_prior["batch_size"])
+    x_gen = generate(denoiser, dates[: config_prior["members"]], config_prior["steps"], config_prior["batch_size"])
     folder.mkdir(parents=True, exist_ok=True)
     torch.save(x_gen.cpu(), folder / "samples.pt")
 
@@ -55,17 +57,21 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     images = {}
     shown  = config_prior["shown"]
     states = {f"Simulation ({d})": x for d, x in zip(dates[:shown], x_a[:shown], strict=True)}
-    states |= {f"Generated #{i + 1}": x for i, x in enumerate(x_gen[:shown])}
+    states |= {f"Generated ({d})": x for d, x in zip(dates[:shown], x_gen[:shown], strict=True)}
     for var in DATASET_VARIABLES:
         save(plot_states(states, var), folder / f"prior_{var}")
         images[f"Prior/Samples {var}"] = wandb.Image(str(folder / f"prior_{var}.png"))
 
-    # Mean and standard deviation of the states, over the generated states and over days of the simulation
-    for name, statistic in (("mean", torch.nanmean), ("std", lambda x, dim: x.std(dim))):
-        maps = {"Simulation": statistic(x_a, dim=0), "Generated": statistic(x_gen, dim=0)}
-        for var in DATASET_VARIABLES:
-            save(plot_states(maps, var, title=f"{var} ({name})"), folder / f"{name}_{var}")
-            images[f"Prior/{name.capitalize()} {var}"] = wandb.Image(str(folder / f"{name}_{var}.png"))
+    # Seasonal means of the generated states and of the days of the simulation, at the same dates
+    months = torch.tensor([int(d[5:7]) for d in dates[: config_prior["members"]]])
+    maps   = {}
+    for season, selected in SEASONS.items():
+        keep = torch.isin(months, torch.tensor(selected)).to(device)
+        maps[f"{season.capitalize()} (simulation)"] = x_a[keep].mean(0)
+        maps[f"{season.capitalize()} (generated)"]  = x_gen[keep].mean(0)
+    for var in DATASET_VARIABLES:
+        save(plot_states(maps, var, title=f"{var} (seasonal means)"), folder / f"means_{var}")
+        images[f"Prior/Seasonal means {var}"] = wandb.Image(str(folder / f"means_{var}.png"))
 
     # The distance between two sets of days of the simulation is the target, that of the generated states the error
     distances = {
