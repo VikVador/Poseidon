@@ -262,7 +262,7 @@ def plot_maps(
 
         # The label of the row (a date or a depth) is written on its left, the colorbar keeping the unit
         axes[r, 0].annotate(
-            row, xy=(-0.24, 0.5), xycoords="axes fraction", rotation=90, ha="center", va="center"
+            row, xy=(-0.34, 0.5), xycoords="axes fraction", rotation=90, ha="center", va="center"
         )
         _colorbar(figure, image, axes[r, :].tolist(), fields, f"[{UNITS[var]}]")
 
