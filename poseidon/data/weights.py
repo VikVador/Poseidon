@@ -1,0 +1,192 @@
+r"""Spatial mask, mesh, coordinates, statistics and loss weights of the northwestern shelf."""
+
+__all__ = [
+    "get_coordinates",
+    "get_weights_mask",
+    "get_weights_mesh",
+    "get_weights_stats",
+    "get_weights_loss",
+]
+
+import numpy as np
+import torch
+import xarray as xr
+
+from torch import Tensor
+
+from poseidon.config import PATH_MASK, PATH_STATS
+from poseidon.data import (
+    DATASET_REGION,
+    DATASET_VARIABLES_OCEAN,
+    DATASET_VARIABLES_SURFACE,
+)
+
+
+def _prepare(t: Tensor, dim: int, device: torch.device | str | None) -> Tensor:
+    r"""Optionally add a batch dimension to a tensor and move it to a device.
+
+    Arguments:
+        t      : Tensor to prepare.
+        dim    : Use 2 to add a leading batch dimension, 1 otherwise.
+        device : Target device, or None to keep the current one.
+
+    Returns:
+        t : Prepared tensor.
+    """
+
+    if dim not in {1, 2}:
+        raise ValueError(f"ERROR - dim must be 1 or 2, got {dim!r}")
+    if dim == 2:
+        t = t.unsqueeze(0)
+    if device is not None:
+        t = t.to(device)
+
+    return t
+
+
+def _mask_dataarray() -> xr.DataArray:
+    r"""Load the cleaned land/sea mask of Neptune, cropped to the domain.
+
+    Returns:
+        mask : Binary data array (Z, Y, X), with 1 on sea and 0 on land.
+    """
+
+    with xr.open_zarr(PATH_MASK) as ds:
+        return ds.mask.isel(
+            longitude=DATASET_REGION["x"],
+            latitude=DATASET_REGION["y"],
+            level=DATASET_REGION["z"],
+        ).load()
+
+
+def _encode_sin_cos(values: Tensor) -> Tensor:
+    r"""Rescale a coordinate to [0, π] over its range and encode it with sin/cos.
+
+    Arguments:
+        values : Coordinate values of any shape (*).
+
+    Returns:
+        encoding : Sine and cosine of the rescaled coordinate (2, *).
+    """
+
+    angle = torch.pi * (values - values.min()) / (values.max() - values.min())
+
+    return torch.stack([angle.sin(), angle.cos()])
+
+
+def get_coordinates() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    r"""Load the coordinates of the domain.
+
+    Returns:
+        latitude  : Latitudes of the grid rows (Y,) [°N].
+        longitude : Longitudes of the grid columns (X,) [°E].
+        depth     : Depths of the levels (Z,) [m].
+    """
+
+    mask = _mask_dataarray()
+
+    return mask.latitude.values, mask.longitude.values, mask.level.values
+
+
+def get_weights_mask(
+    *,
+    dim: int = 1,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    r"""Load the land/sea mask of every channel of a state.
+
+    Arguments:
+        dim    : Use 2 to add a leading batch dimension, 1 otherwise.
+        device : Target device ("cpu" or "cuda").
+
+    Returns:
+        mask : Binary mask (C, Y, X), with 1 on sea and 0 on land.
+    """
+
+    mask = torch.as_tensor(_mask_dataarray().values, dtype=torch.float32)
+    mask = torch.cat(
+        [mask] * len(DATASET_VARIABLES_OCEAN) + [mask[:1]] * len(DATASET_VARIABLES_SURFACE)
+    )
+
+    return _prepare(mask, dim, device)
+
+
+def get_weights_mesh(
+    *,
+    dim: int = 1,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    r"""Build the sin/cos encoded latitude and longitude of the grid.
+
+    Arguments:
+        dim    : Use 2 to add a leading batch dimension, 1 otherwise.
+        device : Target device ("cpu" or "cuda").
+
+    Returns:
+        mesh : (sin, cos) of the latitude and of the longitude (4, Y, X).
+    """
+
+    latitude, longitude, _ = get_coordinates()
+    latitude, longitude = torch.meshgrid(
+        torch.tensor(latitude, dtype=torch.float32),
+        torch.tensor(longitude, dtype=torch.float32),
+        indexing="ij",
+    )
+    mesh = torch.cat([_encode_sin_cos(latitude), _encode_sin_cos(longitude)])
+
+    return _prepare(mesh, dim, device)
+
+
+def get_weights_stats(
+    *,
+    dim: int = 1,
+    device: torch.device | str | None = None,
+) -> tuple[Tensor, Tensor]:
+    r"""Load the standardization statistics of Neptune (1998-2017, log10 for VARIABLES_LOG10) of every channel.
+
+    Arguments:
+        dim    : Use 2 to add a leading batch dimension, 1 otherwise.
+        device : Target device ("cpu" or "cuda").
+
+    Returns:
+        mean : Mean of each channel (C, 1, 1).
+        std  : Standard deviation of each channel (C, 1, 1).
+    """
+
+    with xr.open_zarr(PATH_STATS) as ds:
+        ocean = [
+            ds[var].sel(statistic=["mean", "std"]).isel(depth=DATASET_REGION["z"]).values
+            for var in DATASET_VARIABLES_OCEAN
+        ]
+        surface = [
+            ds[var].sel(statistic=["mean", "std"]).values[:, None]
+            for var in DATASET_VARIABLES_SURFACE
+        ]
+
+    stats = torch.as_tensor(np.concatenate(ocean + surface, axis=1), dtype=torch.float32)
+
+    return _prepare(stats[0, :, None, None], dim, device), _prepare(
+        stats[1, :, None, None], dim, device
+    )
+
+
+def get_weights_loss(
+    *,
+    dim: int = 1,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    r"""Compute the weight of each sea pixel in the loss, such that every channel counts the same.
+
+    Arguments:
+        dim    : Use 2 to add a leading batch dimension, 1 otherwise.
+        device : Target device ("cpu" or "cuda").
+
+    Returns:
+        weights : Weights (C, Y, X), 0 on land, summing to 1.
+    """
+
+    # The deep levels hold fewer sea pixels, so their pixels weigh more
+    mask = get_weights_mask()
+    weights = mask / mask.sum((-2, -1), keepdim=True) / len(mask)
+
+    return _prepare(weights, dim, device)

@@ -1,0 +1,50 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["poseidon-training-prior"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"       : ["bsmfc"]
+    "partition"     : ["ia"]
+    "time"          : ["48:00:00"]
+    "nodes"         : [1]
+    "cpus-per-node" : [64]
+    "gpus-per-node" : [8]
+    "ram-per-node"  : ["1000GB"]
+    "restarts"      : [3]
+
+State:
+    "saving"           : [true]
+    "checkpoint_name"  : [null]
+    "resume_optimizer" : [true]
+
+Training:
+    "batch_size_per_step" : [256]
+    "batch_size_per_gpu"  : [16]
+    "samples_validation"  : [256]
+    "steps_update"        : [131072]
+    "steps_logging"       : [16]
+    "steps_validation"    : [1024]
+    "steps_checkpoint"    : [1024]
+    "stopping_window"     : [null]
+    "stopping_threshold"  : [0.01]
+    "num_workers"         : [7]
+    "prefetch_factor"     : [2]
+    "cache"               : ["/dev/shm/poseidon"]
+    "precision"           : ["bfloat16"]
+    "ema_decay"           : [0.9999]
+    "warmup_steps"        : [2048]
+    "learning_rate_start" : [0.00001]
+    "learning_rate_peak"  : [0.00020]
+    "learning_rate_end"   : [0.000001]
+
+Model:
+    "sigma_min"       : [0.0001]
+    "sigma_max"       : [10000.0]
+    "rho"             : [2.0]
+    "mod_features"    : [256]
+    "hid_channels"    : [1024]
+    "hid_blocks"      : [16]
+    "attention_heads" : [16]
+    "patch_size"      : [4]
+    "rope"            : [true]

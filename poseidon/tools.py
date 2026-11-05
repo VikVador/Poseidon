@@ -1,86 +1,182 @@
-r"""A collection of tools designed to help throughout the project."""
+r"""A collection of tools for various tasks."""
 
-import psutil
-import torch
+__all__ = [
+    "load_configuration",
+    "generate_run_name",
+    "extract_model_hash",
+    "get_wandb_hyperparameters",
+    "freeze_modules",
+    "schedule_training",
+]
 
-from typing import Dict, Sequence
+import cloudpickle
+import hashlib
+import secrets
+import yaml
 
-
-def wandb_get_hyperparameter_score(configs: Sequence[Dict]) -> Dict[str, float]:
-    r"""Define an importance score for each hyperparameter."""
-
-    scores = {}
-    for cfg in configs:
-        for k, v in cfg.items():
-            if k == "batch_size":
-                scores["Batch Size"] = v
-
-            elif k == "blanket_neighbors":
-                scores["Blanket Size (K)"] = v * 2 + 1
-
-            elif k == "steps_gradient_accumulation":
-                scores["Gradient Accumulation Steps"] = v
-
-            elif k == "learning_rate":
-                scores["Learning Rate (init. value)"] = v
-
-            elif k == "weight_decay":
-                scores["Weight Decay"] = v
-
-            elif k == "kernel_size":
-                scores["Kernel Size"] = v
-
-            elif k == "mod_features":
-                scores["Modulation Features"] = v
-
-            elif k == "ffn_factor":
-                scores["Feed-Forward Network Scaling"] = v
-
-            elif k == "hid_channels":
-                scores["Number of Stages"] = len(v)
-                for i, h in enumerate(v):
-                    scores[f"Hidden Channels (Stage {i})"] = h
-
-            elif k == "hid_blocks":
-                for i, b in enumerate(v):
-                    scores[f"Hidden Blocks (Stage {i})"] = b
-
-            elif k == "dropout":
-                scores["Dropout"] = v
-
-    return scores
+from collections.abc import Callable, Sequence
+from dawgz import job, schedule
+from itertools import product
+from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 
-def memory_usage() -> None:
-    r"""Display memory usage for CPU and GPU in [GB]."""
+def load_configuration(path: str | Path) -> list[dict[str, Any]]:
+    r"""Load all combinations of parameters from a YAML configuration file.
 
-    # Conversion factor
-    to_gb = 1 / (1024**3)
+    Arguments:
+        path : Path to the YAML configuration file.
 
-    # -- CPU --
-    cpu_memory_used = round(psutil.virtual_memory().used * to_gb, 2)
+    Returns:
+        configs : List of dicts, one per parameter combination (Cartesian product of list-valued keys).
+    """
 
-    # -- GPU --
-    if torch.cuda.is_available():
-        gpu_props = torch.cuda.get_device_properties(0)
-        gpu_memory = {
-            "total": round(gpu_props.total_memory * to_gb, 2),
-            "reserved": round(torch.cuda.memory_reserved(0) * to_gb, 2),
-            "allocated": round(torch.cuda.memory_allocated(0) * to_gb, 2),
-        }
-    else:
-        gpu_memory = {"total": 0, "reserved": 0, "allocated": 0}
+    def _generate_combinations(d: dict[str, Any]) -> list[dict[str, Any]]:
+        r"""Recursively generate parameter combinations.
 
-    memory_stats = {
-        "CPU_Used_GB": cpu_memory_used,
-        "GPU_Total_GB": gpu_memory["total"],
-        "GPU_Reserved_GB": gpu_memory["reserved"],
-        "GPU_Allocated_GB": gpu_memory["allocated"],
-    }
+        Arguments:
+            d : Configuration, whose list values are the options of a grid search.
 
-    print(
-        f"Memory [GB] | CPU - Used: {memory_stats['CPU_Used_GB']} | "
-        f"GPU - Total: {memory_stats['GPU_Total_GB']} - "
-        f"Reserved: {memory_stats['GPU_Reserved_GB']} - "
-        f"Allocated: {memory_stats['GPU_Allocated_GB']}"
+        Returns:
+            combinations : One configuration per combination of the options.
+        """
+
+        if isinstance(d, dict):
+            combinations = {k: _generate_combinations(v) for k, v in d.items()}
+            keys, values = zip(*combinations.items(), strict=False)
+            return [dict(zip(keys, combo, strict=False)) for combo in product(*values)]
+
+        return d if isinstance(d, list) else [d]
+
+    # Open and read the YAML configuration file
+    with open(path) as file:
+        config = yaml.safe_load(file)
+
+    if not isinstance(config, dict):
+        raise TypeError(
+            f"ERROR - Expected a YAML mapping at the top level, got {type(config).__name__}."
+        )
+
+    # Generate combinations
+    return _generate_combinations(config)
+
+
+def generate_run_name(
+    name: str,
+    previous_run_name: str | None = None,
+    run_id: str | None = None,
+) -> str:
+    r"""Generate a WandB run name, from a descriptive name of the model and a hash.
+
+    Arguments:
+        name              : Descriptive name of the model, e.g. 'DIT_hc768_hb12_ps4'.
+        previous_run_name : WandB name of the resumed run, if any.
+        run_id            : Identifier shared by the jobs of a same training, giving them the same name (random if None).
+
+    Returns:
+        run_name : Run name of the form {name}__XXX[_YYY], XXX identifying this run and YYY the resumed one.
+    """
+
+    run_hash = (
+        secrets.token_hex(2) if run_id is None else hashlib.sha256(run_id.encode()).hexdigest()[:4]
     )
+    run_name = f"{name}__{run_hash.upper()}"
+
+    if previous_run_name is not None:
+        run_name = f"{run_name}_{extract_model_hash(previous_run_name)}"
+
+    return run_name
+
+
+def extract_model_hash(run_name: str) -> str:
+    r"""Extract the unique model-identifying hash from a run name.
+
+    Arguments:
+        run_name : Run name of the form {name}__XXX[_YYY].
+
+    Returns:
+        hash : The XXX hash identifying this specific model.
+    """
+    return run_name.split("__")[-1].split("_")[0]
+
+
+def get_wandb_hyperparameters(config: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    r"""Flatten a nested configuration into scalar hyperparameters, for WandB analysis.
+
+    Arguments:
+        config : Nested configuration, e.g. {"config_processor": {"hid_channels": 512}}.
+        prefix : Prefix of the flattened names, used by the recursion.
+
+    Returns:
+        params : Hyperparameters, e.g. {"config_processor/hid_channels": 512}.
+    """
+
+    params = {}
+    for key, value in config.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            params |= get_wandb_hyperparameters(value, prefix=f"{name}/")
+        elif isinstance(value, list):
+            params |= {f"{name}/{i}": v for i, v in enumerate(value)}
+        else:
+            params[name] = value
+
+    return params
+
+
+def freeze_modules(modules: Sequence[ModuleType]) -> None:
+    r"""Pickle modules by value, such that the jobs run the code as it is at submission.
+
+    Arguments:
+        modules : Modules of the project used by the jobs.
+    """
+
+    for module in modules:
+        cloudpickle.register_pickle_by_value(module)
+
+
+def schedule_training(
+    function: Callable,
+    name: str,
+    config_cluster: dict[str, Any],
+    modules: Sequence[ModuleType],
+    array: int | None = None,
+) -> None:
+    r"""Schedule a distributed training on Slurm with dawgz, torchrun starting one process per GPU.
+
+    Arguments:
+        function       : Training to run, taking the index of the configuration when array is given.
+        name           : Name of the Slurm job, e.g. 'POS-PRIOR'.
+        config_cluster : Slurm resources (nodes, gpus-per-node, cpus-per-node, ram-per-node, time, account, partition).
+        modules        : Modules of the project frozen at submission.
+        array          : Number of configurations trained in a job array, None for a single job.
+    """
+
+    nodes, gpus_per_node = config_cluster["nodes"], config_cluster["gpus-per-node"]
+
+    # Several nodes meet at a rendezvous on the first node, with a port derived from the job ID
+    if nodes > 1:
+        interpreter = (
+            f"torchrun --nnodes {nodes} --nproc-per-node {gpus_per_node} "
+            f"--rdzv_backend=c10d --rdzv_endpoint=$SLURMD_NODENAME:$((20000 + SLURM_JOB_ID % 10000)) "
+            f"--rdzv_id=$SLURM_JOB_ID"
+        )
+    else:
+        interpreter = f"torchrun --nnodes 1 --nproc-per-node {gpus_per_node} --standalone"
+
+    freeze_modules(modules)
+
+    train = job(
+        function,
+        array=array,
+        nodes=nodes,
+        gpus=gpus_per_node,
+        cpus=config_cluster["cpus-per-node"],
+        ram=config_cluster["ram-per-node"],
+        time=config_cluster["time"],
+        account=config_cluster["account"],
+        partition=config_cluster["partition"],
+    )
+
+    schedule(train, name=name, backend="slurm", interpreter=interpreter, export="ALL")

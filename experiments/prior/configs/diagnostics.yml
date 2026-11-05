@@ -1,0 +1,18 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["poseidon-training-prior"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"   : ["bsmfc"]
+    "partition" : ["debug-gpu"]
+    "time"      : ["01:00:00"]
+    "cpus"      : [8]
+    "gpus"      : [1]
+    "ram"       : ["60GB"]
+
+Prior:
+    "members"    : [64]
+    "shown"      : [5]
+    "steps"      : [256]
+    "batch_size" : [16]

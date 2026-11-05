@@ -1,33 +1,44 @@
 r"""A collection of tools designed for data module."""
 
+__all__ = [
+    "assert_date_format",
+    "get_paths_by_date",
+]
+
 import ast
 import re
 
-from typing import Dict, Sequence
+from collections import defaultdict
 
-# isort: split
-from poseidon.config import (
-    PATH_GRID,
-    PATH_PTRC,
-)
+from poseidon.config import PATH_GRID_T, PATH_PTRC
 
 
 def assert_date_format(date_string: str) -> None:
-    r"""Asserts that the date string is in the correct format (YYYY-MM-DD)."""
+    r"""Assert that a date string follows the expected format.
+
+    Arguments:
+        date_string : Date to validate, expected format 'YYYY-MM-DD'.
+    """
+
     pattern = r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"
     if not re.match(pattern, date_string):
         raise ValueError("ERROR - The format is incorrect, it should be YYYY-MM-DD.")
 
 
-def generate_paths() -> Dict[str, Sequence[str]]:
-    r"""Generate paths to access Black Sea simulation monthly grouped results (1980 to 2022)."""
+def get_paths_by_date() -> dict[str, list[str]]:
+    r"""Group the paths of the NEMO physics and biogeochemistry files by date.
 
-    with open(PATH_GRID, "r") as file:
-        physics_data = ast.literal_eval(file.read())
-    with open(PATH_PTRC, "r") as file:
-        biogeochemistry_data = ast.literal_eval(file.read())
-    paths = {}
-    for date_month in physics_data:
-        paths[date_month] = physics_data[date_month] + biogeochemistry_data[date_month]
+    Returns:
+        paths : Paths of the files of each date 'YYYY-MM-DD'.
+    """
 
-    return paths
+    date_to_paths: dict[str, list[str]] = defaultdict(list)
+    for path_list in (PATH_GRID_T, PATH_PTRC):
+        for paths in ast.literal_eval(path_list.read_text()).values():
+            for path in paths:
+                match = re.search(r"BS_1d_(\d{8})_", path)
+                if match:
+                    d = match.group(1)
+                    date_to_paths[f"{d[:4]}-{d[4:6]}-{d[6:]}"].append(path)
+
+    return dict(date_to_paths)

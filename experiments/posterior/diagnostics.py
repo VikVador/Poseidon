@@ -1,0 +1,241 @@
+r"""Sample the posterior p(x | y) of the states given idealized satellite observations, and measure its skill."""
+
+import argparse
+import numpy as np
+import torch
+import wandb
+
+from datetime import date as Date
+from dawgz import after, job, schedule
+from pathlib import Path
+
+import poseidon
+
+from poseidon.config import PATH_DIAGNOSTICS
+from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN
+from poseidon.data.dataset import PoseidonDataset
+from poseidon.diagnostics import SEASONS
+from poseidon.diagnostics.figures import (
+    plot_hypoxia,
+    plot_observations,
+    plot_scores,
+    plot_states,
+    save,
+)
+from poseidon.diagnostics.generate import generate, load_denoiser
+from poseidon.diagnostics.metrics import (
+    CHANNELS_OXYGEN,
+    ensemble_scores,
+    hypoxia_counts,
+    load_mixed_layer,
+)
+from poseidon.observation import OBSERVATIONS, SatelliteObservation
+from poseidon.tools import freeze_modules, load_configuration
+
+# fmt: off
+#
+# Detection thresholds of the hypoxia [mmol/m3]
+THRESHOLDS = [63.0, 80.0]
+
+
+def get_folder(checkpoint: str, config: dict) -> Path:
+    r"""Find the folder of the diagnostics of a checkpoint, for a split and a type of observations.
+
+    Arguments:
+        checkpoint : Folder of the checkpoint in PATH_MODELS.
+        config     : Evaluation configuration.
+
+    Returns:
+        folder : Folder of the diagnostics.
+    """
+    observations = "full" if config["full"] else "satellite"
+    return PATH_DIAGNOSTICS / checkpoint.replace("/", "-") / f"posterior-{config['split']}-{observations}"
+
+
+def get_days(config: dict) -> list[int]:
+    r"""Find the indices of the days of the split that are evaluated, one every stride days.
+
+    Arguments:
+        config : Evaluation configuration.
+
+    Returns:
+        days : Indices of the days.
+    """
+    return list(range(0, len(PoseidonDataset(config["split"])), config["stride"]))
+
+
+def sample_prior(checkpoint: str, config: dict) -> None:
+    r"""Generate the ensemble of the prior p(x), the same for every day since the prior has no date.
+
+    Arguments:
+        checkpoint : Folder of the checkpoint in PATH_MODELS.
+        config     : Evaluation configuration.
+    """
+
+    torch.manual_seed(0)
+    denoiser = load_denoiser(checkpoint)
+    x = generate(denoiser, config["members"], config["steps"], config["batch_size"])
+
+    folder = get_folder(checkpoint, config)
+    folder.mkdir(parents=True, exist_ok=True)
+    torch.save(x.cpu(), folder / "prior.pt")
+
+
+def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
+    r"""Generate the posterior ensemble of each day from its observations, and save its scores and those of the prior.
+
+    Arguments:
+        checkpoint : Folder of the checkpoint in PATH_MODELS.
+        config     : Evaluation configuration.
+        days       : Indices of the days of the split.
+    """
+
+    device   = torch.device("cuda")
+    denoiser = load_denoiser(checkpoint, device)
+    dataset  = PoseidonDataset(config["split"])
+    A        = SatelliteObservation(OBSERVATIONS, full=config["full"]).to(device)
+    mask     = dataset.mask.to(device)
+    folder   = get_folder(checkpoint, config)
+    prior    = dataset.unstandardize(torch.load(folder / "prior.pt").to(device))
+
+    for i in days:
+        x, d = dataset[i]
+        x = x.to(device)
+
+        # The noise of the observations and of the sampler depends on the day only
+        torch.manual_seed(i)
+        y = A.observe(x[None])[0]
+        ensemble = generate(
+            denoiser, config["members"], config["steps"], config["batch_size"], y=y, A=A, iterations=config["iterations"]
+        )
+
+        # Scores in physical units, chlorophyll included
+        x_phy, ensemble_phy = dataset.unstandardize(x), dataset.unstandardize(ensemble)
+        scores = [ensemble_scores(x_phy, e, mask) for e in (ensemble_phy, prior)]
+        hypoxia = [hypoxia_counts(x_phy[CHANNELS_OXYGEN], e[:, CHANNELS_OXYGEN], mask[CHANNELS_OXYGEN], THRESHOLDS) for e in (ensemble_phy, prior)]
+
+        (folder / "days").mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "date"        : d,
+            "members"     : config["members"],
+            "mse"         : torch.stack([s[0] for s in scores]).cpu(),
+            "variance"    : torch.stack([s[1] for s in scores]).cpu(),
+            "counts"      : torch.stack([h[0] for h in hypoxia]).cpu(),
+            "detected"    : torch.stack([h[1] for h in hypoxia]).cpu(),
+            "truth"       : hypoxia[0][2].cpu(),
+            "mixed_layer" : load_mixed_layer(d, mask[0].cpu()),
+        }, folder / "days" / f"{d}.pt")
+
+        # A few days keep their observations and members, for the maps
+        if i in config["shown"]:
+            torch.save({"x": x.cpu(), "y": y.cpu(), "ensemble": ensemble[: config["shown_members"]].cpu()}, folder / "days" / f"{d}-states.pt")
+
+
+def aggregate(checkpoint: str, config: dict, config_wandb: dict) -> None:
+    r"""Gather the scores of every day, draw the figures of the paper and log them to WandB.
+
+    Arguments:
+        checkpoint   : Folder of the checkpoint in PATH_MODELS.
+        config       : Evaluation configuration.
+        config_wandb : Weights & Biases entity, project and mode.
+    """
+
+    folder  = get_folder(checkpoint, config)
+    dataset = PoseidonDataset(config["split"])
+    mask    = dataset.mask
+    days    = [torch.load(f) for f in sorted((folder / "days").glob("????-??-??.pt"))]
+    months  = np.array([Date.fromisoformat(d["date"]).month for d in days])
+    names   = ["Posterior", "Prior"]
+    images  = {}
+
+    for season, selected in {"all": list(range(1, 13)), **SEASONS}.items():
+        keep = np.isin(months, selected)
+        if not keep.any():
+            continue
+
+        # Daily scores, the median and quartiles over the days being drawn
+        scores = {}
+        for k, name in enumerate(names):
+            mse      = torch.stack([d["mse"][k] for d, ok in zip(days, keep, strict=True) if ok]).numpy()
+            variance = torch.stack([d["variance"][k] for d, ok in zip(days, keep, strict=True) if ok]).numpy()
+            members  = days[0]["members"]
+            scores[name] = {
+                "skill"  : np.sqrt(mse),
+                "spread" : np.sqrt(variance),
+                "ratio"  : np.sqrt((members + 1) / members) * np.sqrt(variance / mse),
+            }
+            np.savez(folder / f"scores_{season}_{name.lower()}.npz", **scores[name])
+
+        mixed_layer = np.quantile([d["mixed_layer"] for d, ok in zip(days, keep, strict=True) if ok], [0.25, 0.75])
+        figure = plot_scores(scores, DATASET_VARIABLES_OCEAN, tuple(mixed_layer), title=f"{season.capitalize()} ({keep.sum()} days)")
+        save(figure, folder / f"scores_{season}")
+        images[f"Posterior/Scores ({season})"] = wandb.Image(str(folder / f"scores_{season}.png"))
+
+    # Detection of the hypoxia from June to September, every member counting as a detection
+    summer = np.isin(months, [6, 7, 8, 9])
+    if summer.any():
+        counts = torch.stack([d["counts"] for d, ok in zip(days, summer, strict=True) if ok]).sum(0).double()
+        detection = {}
+        for k, name in enumerate(names):
+            for t, threshold in enumerate(THRESHOLDS):
+                tp, fp, fn, tn = counts[k, t].unbind(-1)
+                detection[f"{name}, {threshold:g} mmol/m3"] = {
+                    "precision"         : (tp / (tp + fp)).numpy(),
+                    "recall"            : (tp / (tp + fn)).numpy(),
+                    "balanced accuracy" : (0.5 * (tp / (tp + fn) + tn / (tn + fp))).numpy(),
+                }
+        np.savez(folder / "hypoxia.npz", **{f"{n}|{m}": v for n, s in detection.items() for m, v in s.items()})
+        save(plot_hypoxia(detection, title=f"June to September ({summer.sum()} days)"), folder / "hypoxia")
+        images["Posterior/Hypoxia"] = wandb.Image(str(folder / "hypoxia.png"))
+
+    # Observations and members of the days kept for the maps
+    A = SatelliteObservation(OBSERVATIONS, full=config["full"])
+    for path in sorted((folder / "days").glob("*-states.pt")):
+        states, d = torch.load(path), path.name[:10]
+        fields = dict(zip(A.variables, [f[0] for f in A.fields(states["y"][None])], strict=True))
+        save(plot_observations(fields, title=f"Observations ({d})"), folder / f"observations_{d}")
+        images[f"Posterior/Observations ({d})"] = wandb.Image(str(folder / f"observations_{d}.png"))
+
+        x = dataset.unstandardize(torch.cat([states["x"][None], states["ensemble"]])).masked_fill(mask == 0, float("nan"))
+        maps = {"Simulation": x[0]} | {f"Member #{m + 1}": x[m + 1] for m in range(len(x) - 1)}
+        for var in DATASET_VARIABLES:
+            save(plot_states(maps, var, title=f"{var} ({d})"), folder / f"members_{d}_{var}")
+            images[f"Posterior/Members {var} ({d})"] = wandb.Image(str(folder / f"members_{d}_{var}.png"))
+
+    wandb.init(**config_wandb, name=f"{checkpoint.replace('/', '-')}-{folder.name}", job_type="diagnostics")
+    wandb.log(images)
+    wandb.finish()
+
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(description="Sample the posterior given idealized satellite observations, and measure its skill.")
+    parser.add_argument("--config", "-c", type=str, required=True, help="Path to the .yml configuration, e.g. configs/diagnostics.yml.")
+    parser.add_argument("--checkpoint", "-m", type=str, required=True, help="Folder of the checkpoint in PATH_MODELS, e.g. PRIOR_hc1024_hb16_ps4__ABCD/ema.")
+    parser.add_argument("--backend", "-b", type=str, default="slurm", choices=["slurm", "async"], help="Computation backend.")
+
+    args    = parser.parse_args()
+    config  = load_configuration(args.config)[0]
+    cluster = config["Cluster"]
+    days    = get_days(config["Evaluation"])
+    chunks  = [days[i : i + config["Evaluation"]["days_per_job"]] for i in range(0, len(days), config["Evaluation"]["days_per_job"])]
+
+    @job(**cluster["prior"])
+    def prior() -> None:
+        r"""Generate the ensemble of the prior."""
+        sample_prior(args.checkpoint, config["Evaluation"])
+
+    @after(prior)
+    @job(array=len(chunks), **cluster["posterior"])
+    def posterior(i: int) -> None:
+        r"""Generate the posterior ensembles of the i-th chunk of days."""
+        sample_posterior(args.checkpoint, config["Evaluation"], chunks[i])
+
+    @after(posterior)
+    @job(**cluster["figures"])
+    def figures() -> None:
+        r"""Gather the scores and draw the figures."""
+        aggregate(args.checkpoint, config["Evaluation"], config["WandB"])
+
+    freeze_modules([poseidon])
+    schedule(figures, name="POS-DIAG-POST", backend=args.backend, export="ALL")

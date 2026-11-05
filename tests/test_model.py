@@ -1,0 +1,66 @@
+r"""Tests for poseidon.model."""
+
+import torch
+
+from azula.denoise import KarrasDenoiser
+
+from poseidon.model import LogitSchedule, loss_denoiser
+
+
+class Identity(torch.nn.Module):
+    r"""Creates a backbone whose denoiser returns its noisy input."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(()))
+
+    def forward(self, x_t: torch.Tensor, c_time: torch.Tensor) -> torch.Tensor:
+        r"""Return the scaled noisy input, such that c_skip x_t + c_out x_t / c_in = x_t."""
+        sigma = torch.exp(c_time).reshape(-1, 1, 1, 1)
+        return x_t * sigma + self.weight
+
+
+def test_logit_schedule_typical() -> None:
+    r"""Determines if the schedule spans exactly [σ_min, σ_max], increases, and is inverted by time."""
+
+    schedule = LogitSchedule(sigma_min=1e-4, sigma_max=1e4, rho=2.0)
+    t = torch.linspace(0, 1, 11, dtype=torch.float64)
+    alpha, sigma = schedule(t)
+
+    assert torch.allclose(alpha, torch.ones_like(t))
+    assert torch.allclose(sigma[[0, -1]], torch.tensor([1e-4, 1e4], dtype=torch.float64))
+    assert torch.all(sigma.diff() > 0)
+    assert torch.allclose(schedule.time(sigma), t, atol=1e-9)
+
+
+def test_logit_schedule_edge() -> None:
+    r"""Determines if the middle of the schedule is the geometric mean of its bounds, whatever the spread."""
+
+    for rho in (0.5, 1.0, 3.0):
+        _, sigma = LogitSchedule(sigma_min=1e-2, sigma_max=1e2, rho=rho)(torch.tensor(0.5))
+        assert torch.isclose(sigma, torch.tensor(1.0), atol=1e-6)
+
+
+def test_loss_denoiser_typical() -> None:
+    r"""Determines if a denoiser returning its noisy input has a loss of about 1 + σ² at each noise level."""
+
+    torch.manual_seed(0)
+    schedule = LogitSchedule(sigma_min=1e-3, sigma_max=1e3)
+    denoiser = KarrasDenoiser(backbone=Identity(), schedule=schedule)
+    x = torch.randn(64, 3, 16, 16)
+    weights = torch.ones(3, 16, 16) / (3 * 16 * 16)
+
+    for sigma in (1e-3, 1e-1, 1.0):
+        t = schedule.time(torch.full((64,), sigma))
+        loss = loss_denoiser(denoiser, x, weights, t)
+        assert abs(loss.item() - (1 + sigma**2)) < 0.05 * (1 + sigma**2)
+
+
+def test_loss_denoiser_edge() -> None:
+    r"""Determines if pixels of zero weight, such as the land, never count in the loss."""
+
+    schedule = LogitSchedule()
+    denoiser = KarrasDenoiser(backbone=Identity(), schedule=schedule)
+    weights = torch.zeros(3, 16, 16)
+
+    assert loss_denoiser(denoiser, torch.randn(4, 3, 16, 16), weights).item() == 0.0

@@ -1,50 +1,68 @@
 [project]
 name = "poseidon"
-version = "0.0.0"
+version = "1.0.0"
+description = "Monitoring the Black Sea hypoxia from satellite observations, as a Bayesian inverse problem."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+
 dependencies = [
-  "bottleneck==1.4.0",
-  "dask==2024.6.2",
-  "einops==0.8.0",
-  "netCDF4==1.7.0",
-  "numcodecs==0.15.1",
-  "numpy==1.26.3",
-  "scipy==1.16.0",
-  "torch==2.5.1",
-  "torchvision==0.20.1",
-  "tqdm==4.66.4",
-  "wandb==0.19.8",
-  "xarray==2024.6.0",
-  "xformers==0.0.28.post3",
-  "zarr==2.18.2",
+  "albus @ git+https://github.com/VikVador/albus@main",
+  "azula @ git+https://github.com/probabilists/azula@dev",
+  "cartopy>=0.24.1",
+  "cloudpickle>=3.1.2",
+  "cmocean>=4.0.3",
+  "dask>=2024.6.2",
+  "dawgz==1.0.4",
+  "matplotlib>=3.9.0",
+  "netCDF4>=1.7.0",
+  "numpy>=1.26.3",
+  "omegaconf>=2.3.0",
+  "pyyaml>=6.0.2",
+  "shaggy @ git+https://github.com/VikVador/shaggy.git",
+  "torch>=2.5.1",
+  "tqdm>=4.66.4",
+  "wandb>=0.26.1",
+  "xarray>=2025.9.0",
+  "zarr>=3.1.2",
 ]
 
 [project.optional-dependencies]
 all = [
-  "cmocean==4.0.3",
-  "dawgz==1.0.3",
   "ipykernel==6.29.5",
   "jupyterlab==4.2.2",
-  "matplotlib==3.9.0",
   "pre-commit==3.7.1",
   "pytest==8.2.2",
-  "ruff==0.4.8",
+  "ruff==0.9.9",
 ]
 
 [tool.ruff]
-extend-include = ["*.ipynb"]
-line-length = 120
+line-length = 99
+exclude = ["notebooks/"]
 
 [tool.ruff.lint]
-extend-select = ["B", "I", "W"]
-ignore = ["E731", "E741"]
+extend-select = ["ANN", "B", "I", "UP", "W"]
+ignore = ["ANN002", "ANN003", "ANN401", "E731", "E741"]
+preview = true
+
+[tool.ruff.lint.extend-per-file-ignores]
+"__init__.py" = ["F401"]
+"test_*.py" = ["F403", "F405"]
 
 [tool.ruff.lint.isort]
+known-third-party = ["wandb"]
 lines-between-types = 1
 relative-imports-order = "closest-to-furthest"
 section-order = ["future", "third-party", "first-party", "local-folder"]
 
 [tool.ruff.format]
 preview = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools.dynamic]
+version = {attr = "poseidon.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["poseidon*"]
