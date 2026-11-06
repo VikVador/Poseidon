@@ -31,6 +31,7 @@ Training:
     "num_workers"         : [7]
     "prefetch_factor"     : [2]
     "cache"               : [null]
+    "dates"               : [null]
     "precision"           : ["bfloat16"]
     "ema_decay"           : [0.999]
     "warmup_steps"        : [256]

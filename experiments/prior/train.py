@@ -174,6 +174,7 @@ def training(
         num_workers,
         prefetch_factor,
         cache,
+        dates,
         precision,
         ema_decay,
         lr_start,
@@ -196,6 +197,7 @@ def training(
         config_training["num_workers"],
         config_training["prefetch_factor"],
         config_training["cache"],
+        config_training["dates"],
         getattr(torch, config_training["precision"]),
         config_training["ema_decay"],
         config_training["learning_rate_start"],
@@ -218,7 +220,7 @@ def training(
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
-    run_name      = generate_run_name(f"PRIOR_hc{config['hid_channels']}_hb{config['hid_blocks']}_ps{config['patch_size']}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRIOR_hc{config['hid_channels']}_hb{config['hid_blocks']}_ps{config['patch_size']}_hd{config.get('head_channels', 0)}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # The exponential moving average of the weights is the model used for sampling
@@ -278,6 +280,7 @@ def training(
         samples_validation = samples_validation,
         seed               = optimizer_step,
         path               = copy_days(cache, local_rank, is_distributed),
+        dates              = dates,
     )
 
     # The network is compiled at its first batch

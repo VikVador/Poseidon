@@ -231,10 +231,14 @@ def untransform(x: Tensor) -> Tensor:
     return torch.cat(channels, dim=-3)
 
 
-def get_datasets(**kwargs) -> tuple[PoseidonDataset, PoseidonDataset, PoseidonDataset]:
+def get_datasets(
+    dates: tuple[str, str] | None = None,
+    **kwargs,
+) -> tuple[PoseidonDataset, PoseidonDataset, PoseidonDataset]:
     r"""Create the training, validation and test datasets.
 
     Arguments:
+        dates  : First and last dates of a part of the training split used by all three datasets, to overfit it.
         kwargs : Forwarded to PoseidonDataset.
 
     Returns:
@@ -242,4 +246,8 @@ def get_datasets(**kwargs) -> tuple[PoseidonDataset, PoseidonDataset, PoseidonDa
         val   : Validation dataset.
         test  : Test dataset.
     """
+
+    if dates is not None:
+        return tuple(PoseidonDataset("training", *dates, **kwargs) for _ in SPLITS)
+
     return tuple(PoseidonDataset(split, **kwargs) for split in SPLITS)
