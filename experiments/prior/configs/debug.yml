@@ -48,3 +48,5 @@ Model:
     "attention_heads" : [12]
     "patch_size"      : [4]
     "rope"            : [true]
+    "head_channels"   : [256]
+    "head_blocks"     : [2]

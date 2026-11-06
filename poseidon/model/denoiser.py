@@ -13,6 +13,7 @@ import torch.nn as nn
 
 from azula.denoise import KarrasDenoiser
 from azula.nn.layers import SineEncoding
+from azula.nn.unet import UNet
 from azula.nn.vit import ViT
 from azula.noise import Schedule
 from torch import Tensor
@@ -94,12 +95,23 @@ class Float32Linear(nn.Linear):
 class Backbone(nn.Module):
     r"""Creates the network of the denoiser, a ViT modulated by the noise level and the date, given the sin/cos mesh.
 
+    The tokens of the ViT gather patches of more values than their channels, so that they cannot carry the noise of
+    each pixel: a convolutional head at full resolution refines the output of the ViT, which removes the small noise.
+
     Arguments:
-        mod_features : Number of features D of the embeddings of the noise level and of the date.
-        config_vit   : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
+        mod_features  : Number of features D of the embeddings of the noise level and of the date.
+        head_channels : Number of channels of the convolutional head, without head if 0.
+        head_blocks   : Number of residual blocks of the convolutional head.
+        config_vit    : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
     """
 
-    def __init__(self, mod_features: int = 256, **config_vit: Any) -> None:
+    def __init__(
+        self,
+        mod_features: int = 256,
+        head_channels: int = 0,
+        head_blocks: int = 1,
+        **config_vit: Any,
+    ) -> None:
         super().__init__()
 
         # The mesh is rebuilt at loading (not saved)
@@ -132,6 +144,19 @@ class Backbone(nn.Module):
         in_proj = self.vit.in_proj
         self.vit.in_proj = Float32Linear(in_proj.in_features, in_proj.out_features)
 
+        # A single level U-Net is a stack of modulated residual convolutions, given the noisy states and the ViT output
+        self.head = None
+        if head_channels > 0:
+            self.head = UNet(
+                in_channels=2 * C,
+                out_channels=C,
+                cond_channels=len(self.mesh),
+                mod_features=mod_features,
+                hid_channels=[head_channels],
+                hid_blocks=[head_blocks],
+                spatial=2,
+            )
+
     def forward(self, x_t: Tensor, c_time: Tensor, date: Tensor) -> Tensor:
         r"""Predict the preconditioned output of the denoiser.
 
@@ -146,8 +171,12 @@ class Backbone(nn.Module):
 
         mesh = self.mesh.expand(len(x_t), *self.mesh.shape).to(x_t)
         mod = self.embedding(c_time) + self.embedding_date(date.to(x_t))
+        y = self.vit(x_t, mod, cond=mesh)
 
-        return self.vit(x_t, mod, cond=mesh)
+        if self.head is None:
+            return y
+
+        return y + self.head(torch.cat([x_t, y], dim=1), mod, cond=mesh)
 
 
 def create_denoiser(
