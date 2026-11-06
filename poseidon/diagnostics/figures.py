@@ -552,7 +552,7 @@ def plot_distances(distances: dict[str, np.ndarray], variables: list[str]) -> pl
         for k in range(len(distances))
     ]
     figure.legend(
-        handles, list(distances), loc="outside lower center", ncols=len(distances), frameon=False
+        handles, list(distances), loc="outside upper center", ncols=len(distances), frameon=False
     )
 
     return figure
@@ -593,7 +593,7 @@ def plot_spectra(
 
     handles = [Line2D([], [], color=GREY if k == 0 else "black") for k in range(len(spectra))]
     figure.legend(
-        handles, list(spectra), loc="outside lower center", ncols=len(spectra), frameon=False
+        handles, list(spectra), loc="outside upper center", ncols=len(spectra), frameon=False
     )
 
     return figure
