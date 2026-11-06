@@ -551,9 +551,7 @@ def plot_distances(distances: dict[str, np.ndarray], variables: list[str]) -> pl
         Line2D([], [], color="black" if k == 0 else GREY, linestyle="-" if k == 0 else "--")
         for k in range(len(distances))
     ]
-    figure.legend(
-        handles, list(distances), loc="outside upper center", ncols=len(distances), frameon=False
-    )
+    axes[0].legend(handles, list(distances), loc="lower right", frameon=False)
 
     return figure
 
@@ -592,9 +590,7 @@ def plot_spectra(
             ax.set_ylabel(r"Power spectral density [$-$]")
 
     handles = [Line2D([], [], color=GREY if k == 0 else "black") for k in range(len(spectra))]
-    figure.legend(
-        handles, list(spectra), loc="outside upper center", ncols=len(spectra), frameon=False
-    )
+    axes[0].legend(handles, list(spectra), loc="lower left", frameon=False)
 
     return figure
 
