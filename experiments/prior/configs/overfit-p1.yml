@@ -1,0 +1,53 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["poseidon-prior-overfit"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"       : ["sail"]
+    "partition"     : ["ia"]
+    "time"          : ["24:00:00"]
+    "nodes"         : [1]
+    "cpus-per-node" : [8]
+    "gpus-per-node" : [1]
+    "ram-per-node"  : ["120GB"]
+    "restarts"      : [0]
+
+State:
+    "saving"           : [true]
+    "checkpoint_name"  : [null]
+    "resume_optimizer" : [true]
+
+Training:
+    "batch_size_per_step" : [4]
+    "batch_size_per_gpu"  : [4]
+    "samples_validation"  : [32]
+    "steps_update"        : [32768]
+    "steps_logging"       : [32]
+    "steps_validation"    : [1024]
+    "steps_checkpoint"    : [1024]
+    "stopping_window"     : [null]
+    "stopping_threshold"  : [0.01]
+    "num_workers"         : [6]
+    "prefetch_factor"     : [2]
+    "cache"               : [null]
+    "dates"               : [["2010-06-01", "2010-08-29"]]
+    "precision"           : ["bfloat16"]
+    "ema_decay"           : [0.999]
+    "warmup_steps"        : [512]
+    "learning_rate_start" : [0.00001]
+    "learning_rate_peak"  : [0.00020]
+    "learning_rate_end"   : [0.00001]
+
+Model:
+    "sigma_min"       : [0.0001]
+    "sigma_max"       : [10000.0]
+    "rho"             : [2.0]
+    "mod_features"    : [256]
+    "hid_channels"    : [256, 512]
+    "hid_blocks"      : [6]
+    "attention_heads" : [8]
+    "patch_size"      : [1]
+    "rope"            : [true]
+    "head_channels"   : [0]
+    "head_blocks"     : [2]

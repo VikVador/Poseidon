@@ -12,6 +12,8 @@ Cluster:
     "ram"       : ["60GB"]
 
 Prior:
+    "split"      : ["validation"]
+    "dates"      : [null]
     "members"    : [128]
     "shown"      : [3]
     "steps"      : [256]

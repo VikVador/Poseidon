@@ -1,0 +1,20 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["poseidon-prior-overfit"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"   : ["bsmfc"]
+    "partition" : ["debug-gpu"]
+    "time"      : ["01:00:00"]
+    "cpus"      : [8]
+    "gpus"      : [1]
+    "ram"       : ["60GB"]
+
+Prior:
+    "split"      : ["training"]
+    "dates"      : [["2010-06-01", "2010-08-29"]]
+    "members"    : [32]
+    "shown"      : [3]
+    "steps"      : [256]
+    "batch_size" : [16]

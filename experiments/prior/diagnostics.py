@@ -41,7 +41,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
 
     device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     denoiser = load_denoiser(checkpoint, device)
-    dataset  = PoseidonDataset("validation")
+    dataset  = PoseidonDataset(config_prior["split"], *(config_prior["dates"] or [None, None]))
     folder   = PATH_DIAGNOSTICS / checkpoint.replace("/", "-") / "prior"
 
     # Two disjoint sets of days of the simulation, drawn at random but always the same, and generated states
@@ -64,10 +64,11 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
 
     images = {}
 
-    # A few days of the simulation, one per season, next to states generated at their dates
+    # Four days of the simulation spread over the dates of the dataset, next to states generated at their dates
     shown      = config_prior["shown"]
-    days_shown = [dataset.dates[dataset.indices[0]][:4] + f"-{m:02d}-15" for m in (1, 4, 7, 10)]
-    x_shown    = torch.stack([dataset[dataset.dates.index(d)][0] for d in days_shown]).to(device)
+    indices    = np.linspace(0, len(dataset) - 1, 4).round().astype(int).tolist()
+    days_shown = [dataset[i][1] for i in indices]
+    x_shown    = torch.stack([dataset[i][0] for i in indices]).to(device)
     x_shown    = dataset.unstandardize(x_shown).masked_fill(mask == 0, float("nan"))
     g_shown    = generate(denoiser, [d for d in days_shown for _ in range(shown)], config_prior["steps"], config_prior["batch_size"])
     g_shown    = dataset.unstandardize(g_shown).masked_fill(mask == 0, float("nan")).unflatten(0, (len(days_shown), shown))
@@ -88,7 +89,8 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     means  = {}
     for season, selected in SEASONS.items():
         keep = torch.isin(months, torch.tensor(selected)).to(device)
-        means[season.capitalize()] = (x_a[keep].mean(0), x_gen[keep].mean(0))
+        if keep.any():
+            means[season.capitalize()] = (x_a[keep].mean(0), x_gen[keep].mean(0))
 
     for var in DATASET_VARIABLES:
         for level in levels_shown(var)[::2]:
