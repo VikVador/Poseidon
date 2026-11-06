@@ -214,6 +214,10 @@ def training(
 
     # The denoiser is built from scratch or from the configuration of a checkpoint
     config = config_model if checkpoint_name is None else OmegaConf.to_container(load_config(PATH_MODELS / checkpoint_name))
+
+    # The network only sees log(σ), so a checkpoint can be fine-tuned on the noise levels of another schedule
+    if checkpoint_name is not None:
+        config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho")}
     model  = create_denoiser(**config).to(device)
     if checkpoint_name is not None:
         model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
