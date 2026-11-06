@@ -63,12 +63,19 @@ class SatelliteObservation(nn.Module):
     Arguments:
         observations : Bias, error and shape of the grid of each observed variable, e.g. OBSERVATIONS.
         full         : Whether every variable is observed on the grid of the model (y* in the paper).
+        statistics   : Mean (C, 1, 1) or (C, Y, X) and standard deviation (C, 1, 1) of the standardization of the
+                       observed day, from PoseidonDataset.statistics, the global ones of Neptune if None.
     """
 
-    def __init__(self, observations: dict[str, dict], full: bool = False) -> None:
+    def __init__(
+        self,
+        observations: dict[str, dict],
+        full: bool = False,
+        statistics: tuple[Tensor, Tensor] | None = None,
+    ) -> None:
         super().__init__()
 
-        mean, std = get_weights_stats()
+        mean, std = get_weights_stats() if statistics is None else statistics
         mask = get_weights_mask()[0]
 
         self.variables = list(observations)
@@ -79,8 +86,8 @@ class SatelliteObservation(nn.Module):
         self.errors = [observations[var]["std"] for var in self.variables]
         self.biases = [observations[var]["bias"] for var in self.variables]
         self.register_buffer("mask", mask, persistent=False)
-        self.register_buffer("mean", mean[self.channels, 0, 0], persistent=False)
-        self.register_buffer("std", std[self.channels, 0, 0], persistent=False)
+        self.register_buffer("mean", mean[self.channels].float(), persistent=False)
+        self.register_buffer("std", std[self.channels].float(), persistent=False)
 
         # A coarse pixel is observed when most of its interpolation lies on sea
         for i, shape in enumerate(self.shapes):

@@ -38,7 +38,7 @@ def test_dataset_typical() -> None:
 
     assert x.shape == (C, Y, X) and date == "2018-01-01"
     assert torch.all(x[~sea] == 0) and not torch.isnan(x).any()
-    assert torch.allclose(dataset.standardize(raw)[sea], x[sea])
+    assert torch.allclose(dataset.standardize(raw, date)[sea], x[sea])
 
 
 def test_get_weights_date_typical() -> None:

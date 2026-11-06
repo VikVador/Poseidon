@@ -9,10 +9,11 @@ import wandb
 from datetime import date as Date
 from dawgz import after, job, schedule
 from pathlib import Path
+from shaggy.tools import load_config
 
 import poseidon
 
-from poseidon.config import PATH_DIAGNOSTICS
+from poseidon.config import PATH_DIAGNOSTICS, PATH_MODELS
 from poseidon.data import DATASET_VARIABLES, DATASET_VARIABLES_OCEAN, Z
 from poseidon.data.dataset import PoseidonDataset
 from poseidon.data.weights import get_coordinates
@@ -82,8 +83,7 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
 
     device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     denoiser = load_denoiser(checkpoint, device)
-    dataset  = PoseidonDataset(config["split"])
-    A        = SatelliteObservation(OBSERVATIONS, full=config["full"]).to(device)
+    dataset  = PoseidonDataset(config["split"], standardization=denoiser.standardization)
     mask     = dataset.mask.to(device)
     folder   = get_folder(checkpoint, config)
     levels   = int((get_coordinates()[2] <= DEPTH_HYPOXIA).sum())
@@ -98,13 +98,14 @@ def sample_posterior(checkpoint: str, config: dict, days: list[int]) -> None:
 
         # The noise of the observations and of the sampler depends on the day only
         torch.manual_seed(i)
+        A        = SatelliteObservation(OBSERVATIONS, full=config["full"], statistics=dataset.statistics(d)).to(device)
         y        = A.observe(x[None])[0]
         dates    = [d] * config["members"]
         ensemble = generate(denoiser, dates, config["steps"], config["batch_size"], y=y, A=A, iterations=config["iterations"])
         prior    = generate(denoiser, dates, config["steps"], config["batch_size"])
 
         # Scores in physical units, chlorophyll included
-        x_phy, ensemble_phy, prior = dataset.unstandardize(x), dataset.unstandardize(ensemble), dataset.unstandardize(prior)
+        x_phy, ensemble_phy, prior = dataset.unstandardize(x, d), dataset.unstandardize(ensemble, d), dataset.unstandardize(prior, d)
         scores = [ensemble_scores(x_phy, e, mask) for e in (ensemble_phy, prior)]
         hypoxia = [hypoxia_counts(x_phy[CHANNELS_OXYGEN], e[:, CHANNELS_OXYGEN], shelf, THRESHOLDS, levels) for e in (ensemble_phy, prior)]
 
@@ -137,7 +138,7 @@ def aggregate(checkpoint: str, config: dict, config_wandb: dict) -> None:
     """
 
     folder  = get_folder(checkpoint, config)
-    dataset = PoseidonDataset(config["split"])
+    dataset = PoseidonDataset(config["split"], standardization=load_config(PATH_MODELS / checkpoint).get("standardization", "global"))
     mask    = dataset.mask
     days    = [torch.load(f) for f in sorted((folder / "days").glob("????-??-??.pt"))]
     months  = np.array([Date.fromisoformat(d["date"]).month for d in days])
@@ -209,7 +210,7 @@ def aggregate(checkpoint: str, config: dict, config_wandb: dict) -> None:
         save(plot_observations(fields, title=f"Observations ({d})"), folder / f"observations_{d}")
         images[f"Posterior/Observations ({d})"] = wandb.Image(str(folder / f"observations_{d}.png"))
 
-        x = dataset.unstandardize(torch.cat([states["x"][None], states["ensemble"]])).masked_fill(mask == 0, float("nan"))
+        x = dataset.unstandardize(torch.cat([states["x"][None], states["ensemble"]]), d).masked_fill(mask == 0, float("nan"))
         for var in DATASET_VARIABLES:
             maps = {
                 depth_label(var, level): {"Simulation": x[0, channel(var, level)].numpy()}

@@ -41,7 +41,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
 
     device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     denoiser = load_denoiser(checkpoint, device)
-    dataset  = PoseidonDataset(config_prior["split"], *(config_prior["dates"] or [None, None]))
+    dataset  = PoseidonDataset(config_prior["split"], *(config_prior["dates"] or [None, None]), standardization=denoiser.standardization)
     folder   = PATH_DIAGNOSTICS / checkpoint.replace("/", "-") / f"prior-eta{config_prior['eta']:g}"
 
     # Two disjoint sets of days of the simulation, drawn at random but always the same, and generated states
@@ -58,8 +58,8 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
 
     # Back to physical units, with NaN on land
     mask   = dataset.mask.to(device)
-    x_true = dataset.unstandardize(x_true).masked_fill(mask == 0, float("nan"))
-    x_gen  = dataset.unstandardize(x_gen).masked_fill(mask == 0, float("nan"))
+    x_true = dataset.unstandardize(x_true, dates).masked_fill(mask == 0, float("nan"))
+    x_gen  = dataset.unstandardize(x_gen, dates[: config_prior["members"]]).masked_fill(mask == 0, float("nan"))
     x_a, x_b = x_true[: config_prior["members"]], x_true[config_prior["members"] :]
 
     images = {}
@@ -69,9 +69,9 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     indices    = np.linspace(0, len(dataset) - 1, 4).round().astype(int).tolist()
     days_shown = [dataset[i][1] for i in indices]
     x_shown    = torch.stack([dataset[i][0] for i in indices]).to(device)
-    x_shown    = dataset.unstandardize(x_shown).masked_fill(mask == 0, float("nan"))
+    x_shown    = dataset.unstandardize(x_shown, days_shown).masked_fill(mask == 0, float("nan"))
     g_shown    = generate(denoiser, [d for d in days_shown for _ in range(shown)], config_prior["steps"], config_prior["batch_size"], eta=config_prior["eta"])
-    g_shown    = dataset.unstandardize(g_shown).masked_fill(mask == 0, float("nan")).unflatten(0, (len(days_shown), shown))
+    g_shown    = dataset.unstandardize(g_shown, [d for d in days_shown for _ in range(shown)]).masked_fill(mask == 0, float("nan")).unflatten(0, (len(days_shown), shown))
 
     for var in DATASET_VARIABLES:
         for level in levels_shown(var)[::2]:

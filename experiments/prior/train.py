@@ -217,7 +217,7 @@ def training(
 
     # The network only sees log(σ), so a checkpoint can be fine-tuned on the noise levels of another schedule
     if checkpoint_name is not None:
-        config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho")}
+        config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization")}
     model  = create_denoiser(**config).to(device)
     if checkpoint_name is not None:
         model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
@@ -288,6 +288,7 @@ def training(
         seed               = optimizer_step,
         path               = copy_days(cache, local_rank, is_distributed),
         dates              = dates,
+        standardization    = model.standardization,
     )
 
     # The network is compiled at its first batch, except with patches of 1, whose compiled attention crashes

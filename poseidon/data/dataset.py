@@ -13,6 +13,7 @@ import numpy as np
 import torch
 import xarray as xr
 
+from datetime import date as Date
 from pathlib import Path
 from torch import Tensor
 from torch.utils.data import Dataset
@@ -117,9 +118,11 @@ class PoseidonDataset(Dataset):
         split          : Name of the split, 'training', 'validation' or 'test'.
         date_start     : First date kept (format: 'YYYY-MM-DD'), the start of the split if None.
         date_end       : Last date kept (format: 'YYYY-MM-DD'), the end of the split if None.
-        standardized   : If True, standardize each channel with the statistics of Neptune.
-        fill_with_nans : If True, land pixels are NaN instead of 0.
-        path           : Folder of the preprocessed arrays, e.g. a copy in memory of PATH_DAYS.
+        standardized    : If True, standardize each channel.
+        fill_with_nans  : If True, land pixels are NaN instead of 0.
+        path            : Folder of the preprocessed arrays, e.g. a copy in memory of PATH_DAYS.
+        standardization : 'global', with the statistics of Neptune, or 'daily', with the mean field and the standard
+                          deviation of each channel of the day of the year (run_climatology.py), giving anomalies.
     """
 
     def __init__(
@@ -130,6 +133,7 @@ class PoseidonDataset(Dataset):
         standardized: bool = True,
         fill_with_nans: bool = False,
         path: Path = PATH_DAYS,
+        standardization: str = "global",
     ) -> None:
         super().__init__()
 
@@ -137,16 +141,22 @@ class PoseidonDataset(Dataset):
         for d in (date_start, date_end):
             if d is not None:
                 assert_date_format(d)
+        valid = standardization in ("global", "daily")
+        assert valid, (
+            f"ERROR - standardization must be 'global' or 'daily', got {standardization}."
+        )
 
         self.split = split
         self.path = Path(path)
         self.standardized = standardized
         self.fill_with_nans = fill_with_nans
         self.mask = get_weights_mask()
+        self.standardization = standardization
         self.mean, self.std = get_weights_stats()
 
-        # Each worker opens the array at its first sample
+        # Each worker opens the arrays at its first sample, the daily mean fields included
         self.array = None
+        self.daily = None
         self.dates = json.loads((self.path / f"{split}.json").read_text())
         self.indices = [
             i
@@ -164,7 +174,7 @@ class PoseidonDataset(Dataset):
 
     def __getstate__(self) -> dict:
         r"""Drop the opened array, such that each worker opens its own."""
-        return self.__dict__ | {"array": None}
+        return self.__dict__ | {"array": None, "daily": None}
 
     def __getitem__(self, idx: int) -> tuple[Tensor, str]:
         r"""Return the state of a day and its date.
@@ -184,33 +194,70 @@ class PoseidonDataset(Dataset):
         x = torch.from_numpy(np.array(self.array[i]))
 
         if self.standardized:
-            x = self.standardize(x)
+            x = self.standardize(x, self.dates[i])
         if not self.fill_with_nans:
             x = x.nan_to_num(0.0) * self.mask
 
         return x, self.dates[i]
 
-    def standardize(self, x: Tensor) -> Tensor:
-        r"""Standardize states with the statistics of Neptune.
+    def statistics(self, dates: str | list[str]) -> tuple[Tensor, Tensor]:
+        r"""Return the statistics standardizing the states of some days.
 
         Arguments:
-            x : States (..., C, Y, X), in physical units (log10 for VARIABLES_LOG10).
+            dates : Date string 'YYYY-MM-DD' of a state, or of each state of a batch.
+
+        Returns:
+            mean : Mean (C, 1, 1), or mean fields of the days of the year, (C, Y, X) or (B, C, Y, X).
+            std  : Standard deviation (C, 1, 1), or of the days of the year, (C, 1, 1) or (B, C, 1, 1).
+        """
+
+        if self.standardization == "global":
+            return self.mean, self.std
+
+        if self.daily is None:
+            self.daily = (
+                np.load(PATH_DAYS / "climatology_mean.npy", mmap_mode="r"),
+                torch.from_numpy(np.load(PATH_DAYS / "climatology_std.npy")),
+            )
+
+        single = isinstance(dates, str)
+        days = [
+            Date.fromisoformat(d).timetuple().tm_yday - 1 for d in ([dates] if single else dates)
+        ]
+        mean = torch.from_numpy(np.stack([self.daily[0][day] for day in days]))
+        std = self.daily[1][days][..., None, None]
+
+        return (mean[0], std[0]) if single else (mean, std)
+
+    def standardize(self, x: Tensor, dates: str | list[str]) -> Tensor:
+        r"""Standardize states, into anomalies to the day of the year for the daily standardization.
+
+        Arguments:
+            x     : States (..., C, Y, X), in physical units (log10 for VARIABLES_LOG10).
+            dates : Date string 'YYYY-MM-DD' of the state, or of each state of the batch.
 
         Returns:
             x : Standardized states, same shape.
         """
-        return (x - self.mean.to(x)) / self.std.to(x)
 
-    def unstandardize(self, x: Tensor) -> Tensor:
+        mean, std = self.statistics(dates)
+
+        return (x - mean.to(x)) / std.to(x)
+
+    def unstandardize(self, x: Tensor, dates: str | list[str]) -> Tensor:
         r"""Bring standardized states back to physical units, CHL included.
 
         Arguments:
-            x : Standardized states (..., C, Y, X).
+            x     : Standardized states (..., C, Y, X).
+            dates : Date string 'YYYY-MM-DD' of the state, or of each state of the batch.
 
         Returns:
             x : States in physical units, same shape.
         """
-        return untransform(x * self.std.to(x) + self.mean.to(x))
+
+        mean, std = self.statistics(dates)
+
+        return untransform(x * std.to(x) + mean.to(x))
 
 
 def untransform(x: Tensor) -> Tensor:

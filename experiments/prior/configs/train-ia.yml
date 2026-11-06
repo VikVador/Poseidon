@@ -45,6 +45,7 @@ Model:
     "sigma_min"       : [0.0001]
     "sigma_max"       : [10000.0]
     "rho"             : [2.0]
+    "standardization" : ["global"]
     "mod_features"    : [256]
     "hid_channels"    : [1024]
     "hid_blocks"      : [16]

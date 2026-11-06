@@ -72,7 +72,11 @@ def check() -> None:
         # Double precision, since the variance is the difference of two close moments
         count, total, squares, nans = (np.zeros(C) for _ in range(4))
         for t in range(len(array)):
-            x = dataset.standardize(dataset.mask.new_tensor(array[t])).numpy().astype(np.float64)
+            x = (
+                dataset.standardize(dataset.mask.new_tensor(array[t]), dataset.dates[t])
+                .numpy()
+                .astype(np.float64)
+            )
             x[~sea] = 0.0
             nans += np.isnan(x).sum((-2, -1))
             x = np.nan_to_num(x)

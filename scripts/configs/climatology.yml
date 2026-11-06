@@ -1,0 +1,6 @@
+Compute:
+    "cpus"      : [4]
+    "ram"       : ["96GB"]
+    "time"      : ["03:00:00"]
+    "account"   : ["bsmfc"]
+    "partition" : ["shared"]
