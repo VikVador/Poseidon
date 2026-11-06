@@ -175,6 +175,7 @@ def training(
         prefetch_factor,
         cache,
         dates,
+        compile_model,
         precision,
         ema_decay,
         lr_start,
@@ -198,6 +199,7 @@ def training(
         config_training["prefetch_factor"],
         config_training["cache"],
         config_training["dates"],
+        config_training["compile"],
         getattr(torch, config_training["precision"]),
         config_training["ema_decay"],
         config_training["learning_rate_start"],
@@ -284,8 +286,9 @@ def training(
         dates              = dates,
     )
 
-    # The network is compiled at its first batch
-    model.backbone.compile()
+    # The network is compiled at its first batch, except with patches of 1, whose compiled attention crashes
+    if compile_model:
+        model.backbone.compile()
     model_loss = LossModule(model)
     ema_loss   = LossModule(ema.module)
 

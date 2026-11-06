@@ -32,6 +32,7 @@ Training:
     "prefetch_factor"     : [2]
     "cache"               : ["/dev/shm/poseidon"]
     "dates"               : [null]
+    "compile"             : [true]
     "precision"           : ["bfloat16"]
     "ema_decay"           : [0.9999]
     "warmup_steps"        : [2048]
