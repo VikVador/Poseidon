@@ -5,6 +5,7 @@ __all__ = [
     "Backbone",
     "create_denoiser",
     "loss_denoiser",
+    "noise_time",
 ]
 
 import math
@@ -15,7 +16,7 @@ from azula.denoise import KarrasDenoiser
 from azula.nn.layers import SineEncoding
 from azula.nn.unet import UNet
 from azula.nn.vit import ViT
-from azula.noise import Schedule
+from azula.noise import RectifiedSchedule, Schedule, VESchedule
 from torch import Tensor
 from typing import Any
 
@@ -206,6 +207,7 @@ class Backbone(nn.Module):
 
 
 def create_denoiser(
+    schedule: str = "logit",
     sigma_min: float = 1e-3,
     sigma_max: float = 1e3,
     rho: float = 2.0,
@@ -214,18 +216,53 @@ def create_denoiser(
     r"""Create the EDM denoiser of the states.
 
     Arguments:
-        sigma_min       : Smallest noise level.
-        sigma_max       : Largest noise level.
-        rho             : Spread of the log noise levels.
+        schedule        : Noise schedule, 'logit' (the paper), 've' (log-linear) or 'rectified' (both from azula).
+        sigma_min       : Smallest noise level σ/α.
+        sigma_max       : Largest noise level σ/α.
+        rho             : Spread of the log noise levels of the logit schedule.
         config_backbone : Keyword arguments of the Backbone.
 
     Returns:
         denoiser : Denoiser D(x_t, t, date) ≈ E[x | x_t, date].
     """
 
-    schedule = LogitSchedule(sigma_min=sigma_min, sigma_max=sigma_max, rho=rho)
+    schedules = {
+        "logit": lambda: LogitSchedule(sigma_min=sigma_min, sigma_max=sigma_max, rho=rho),
+        "ve": lambda: VESchedule(sigma_min=sigma_min, sigma_max=sigma_max),
+        "rectified": lambda: RectifiedSchedule(alpha_min=1 / sigma_max, sigma_min=sigma_min),
+    }
 
-    return KarrasDenoiser(backbone=Backbone(**config_backbone), schedule=schedule)
+    # Security
+    assert schedule in schedules, (
+        f"ERROR - schedule must be one of {list(schedules)}, got {schedule}."
+    )
+
+    return KarrasDenoiser(backbone=Backbone(**config_backbone), schedule=schedules[schedule]())
+
+
+def noise_time(schedule: Schedule, sigma: Tensor, iterations: int = 64) -> Tensor:
+    r"""Find the times of noise levels σ/α, by bisection since the noise level increases with time.
+
+    Arguments:
+        schedule   : Noise schedule.
+        sigma      : Noise levels σ/α, with shape (*).
+        iterations : Number of bisection steps.
+
+    Returns:
+        t : Times, with shape (*).
+    """
+
+    low, high = (
+        torch.zeros_like(sigma, dtype=torch.float64),
+        torch.ones_like(sigma, dtype=torch.float64),
+    )
+    for _ in range(iterations):
+        middle = (low + high) / 2
+        alpha_t, sigma_t = schedule(middle)
+        below = sigma_t / alpha_t < sigma
+        low, high = torch.where(below, middle, low), torch.where(below, high, middle)
+
+    return ((low + high) / 2).to(sigma)
 
 
 def loss_denoiser(
@@ -251,12 +288,12 @@ def loss_denoiser(
     if t is None:
         t = torch.rand(len(x), device=x.device)
 
-    _, sigma_t = denoiser.schedule(t)
-    sigma_t = sigma_t[:, None, None, None]
-    x_t = x + sigma_t * torch.randn_like(x)
+    alpha_t, sigma_t = denoiser.schedule(t)
+    alpha_t, sigma_t = alpha_t[:, None, None, None], sigma_t[:, None, None, None]
+    x_t = alpha_t * x + sigma_t * torch.randn_like(x)
 
-    # The weight λ(σ) = 1 + 1/σ² gives each noise level an error of the order of 1
+    # The weight λ = 1 + (α/σ)² gives each noise level an error of the order of 1
     x_hat = denoiser(x_t, t, **kwargs).mean.float()
-    error = (1 + 1 / sigma_t**2) * (x_hat - x) ** 2
+    error = (1 + (alpha_t / sigma_t) ** 2) * (x_hat - x) ** 2
 
     return (weights * error).sum((-3, -2, -1)).mean()

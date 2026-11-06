@@ -29,7 +29,7 @@ from poseidon.config import PATH_DAYS, PATH_MODELS
 from poseidon.data.dataloader import get_dataloaders
 from poseidon.data.dataset import SPLITS
 from poseidon.data.weights import get_weights_date, get_weights_loss
-from poseidon.model import create_denoiser, loss_denoiser
+from poseidon.model import create_denoiser, loss_denoiser, noise_time
 from poseidon.tools import (
     generate_run_name,
     get_wandb_hyperparameters,
@@ -41,7 +41,7 @@ from poseidon.training import get_run_id, submit_resume
 # fmt: off
 #
 # Noise levels at which the validation loss is measured
-SIGMAS_VALIDATION = [1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2]
+SIGMAS_VALIDATION = [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2]
 
 
 def copy_days(cache: str | None, local_rank: int, is_distributed: bool) -> Path:
@@ -326,7 +326,7 @@ def training(
     samples_seen             = 0   if state is None else state["samples_seen"]
     losses_validation        = []  if state is None else state["losses_validation"]
     loss_validation_best     = float("inf") if state is None else state["loss_validation_best"]
-    times_validation         = model.schedule.time(torch.tensor(SIGMAS_VALIDATION, device=device))
+    times_validation         = noise_time(model.schedule, torch.tensor(SIGMAS_VALIDATION, device=device))
 
     # Waiting for processes to be ready
     if is_distributed:

@@ -3,8 +3,9 @@ r"""Tests for poseidon.model."""
 import torch
 
 from azula.denoise import KarrasDenoiser
+from azula.noise import RectifiedSchedule, VESchedule
 
-from poseidon.model import LogitSchedule, loss_denoiser
+from poseidon.model import LogitSchedule, loss_denoiser, noise_time
 
 
 class Identity(torch.nn.Module):
@@ -64,3 +65,27 @@ def test_loss_denoiser_edge() -> None:
     weights = torch.zeros(3, 16, 16)
 
     assert loss_denoiser(denoiser, torch.randn(4, 3, 16, 16), weights).item() == 0.0
+
+
+def test_noise_time_typical() -> None:
+    r"""Determines if the bisection finds the times of noise levels, for the schedules of azula and of the paper."""
+
+    sigma = torch.tensor([1e-4, 1e-2, 1.0, 1e2], dtype=torch.float64)
+    schedules = [
+        VESchedule(sigma_min=1e-5, sigma_max=1e4),
+        RectifiedSchedule(alpha_min=1e-4, sigma_min=1e-5),
+        LogitSchedule(1e-4, 1e4),
+    ]
+
+    for schedule in schedules:
+        alpha, sigma_t = schedule(noise_time(schedule, sigma))
+        assert torch.allclose(sigma_t / alpha, sigma, rtol=1e-6)
+
+
+def test_noise_time_edge() -> None:
+    r"""Determines if the variance exploding schedule is log-linear, the middle time giving the geometric mean."""
+
+    schedule = VESchedule(sigma_min=1e-5, sigma_max=1e5)
+    t = noise_time(schedule, torch.tensor(1.0, dtype=torch.float64))
+
+    assert torch.isclose(t, torch.tensor(0.5, dtype=torch.float64))
