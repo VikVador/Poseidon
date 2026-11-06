@@ -254,7 +254,8 @@ def training(
                 "Hyperparameters" : get_wandb_hyperparameters({**config_training, **config}),
             },
         )
-        wandb.log({"Informations/Trainable Parameters [M]": sum(p.numel() for p in model.parameters()) / 1e6})
+        # A value logged without an update has no point on the charts, so the size of the model goes in the config
+        wandb.config.update({"Trainable Parameters [M]": sum(p.numel() for p in model.parameters()) / 1e6})
         wandb.define_metric("*", step_metric="Informations/Steps Update")
     else:
         wandb.init(mode="disabled")
