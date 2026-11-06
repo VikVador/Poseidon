@@ -42,7 +42,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     denoiser = load_denoiser(checkpoint, device)
     dataset  = PoseidonDataset(config_prior["split"], *(config_prior["dates"] or [None, None]))
-    folder   = PATH_DIAGNOSTICS / checkpoint.replace("/", "-") / "prior"
+    folder   = PATH_DIAGNOSTICS / checkpoint.replace("/", "-") / f"prior-eta{config_prior['eta']:g}"
 
     # Two disjoint sets of days of the simulation, drawn at random but always the same, and generated states
     generator = torch.Generator().manual_seed(0)
@@ -52,7 +52,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
 
     # Each generated state shares the date of a day of the first set, so that both sample p(x | d) at the same dates
     torch.manual_seed(0)
-    x_gen = generate(denoiser, dates[: config_prior["members"]], config_prior["steps"], config_prior["batch_size"])
+    x_gen = generate(denoiser, dates[: config_prior["members"]], config_prior["steps"], config_prior["batch_size"], eta=config_prior["eta"])
     folder.mkdir(parents=True, exist_ok=True)
     torch.save(x_gen.cpu(), folder / "samples.pt")
 
@@ -70,7 +70,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
     days_shown = [dataset[i][1] for i in indices]
     x_shown    = torch.stack([dataset[i][0] for i in indices]).to(device)
     x_shown    = dataset.unstandardize(x_shown).masked_fill(mask == 0, float("nan"))
-    g_shown    = generate(denoiser, [d for d in days_shown for _ in range(shown)], config_prior["steps"], config_prior["batch_size"])
+    g_shown    = generate(denoiser, [d for d in days_shown for _ in range(shown)], config_prior["steps"], config_prior["batch_size"], eta=config_prior["eta"])
     g_shown    = dataset.unstandardize(g_shown).masked_fill(mask == 0, float("nan")).unflatten(0, (len(days_shown), shown))
 
     for var in DATASET_VARIABLES:
@@ -120,7 +120,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
         save(plot_spectra(spectra, DATASET_VARIABLES, level), folder / f"spectra_{level}")
         images[f"Prior/Power spectra (level {level})"] = wandb.Image(str(folder / f"spectra_{level}.png"))
 
-    wandb.init(**config_wandb, name=f"{checkpoint.replace('/', '-')}-prior", job_type="diagnostics")
+    wandb.init(**config_wandb, name=f"{checkpoint.replace('/', '-')}-prior-eta{config_prior['eta']:g}", job_type="diagnostics")
     wandb.log(images)
     wandb.finish()
 

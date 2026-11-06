@@ -102,6 +102,7 @@ class Backbone(nn.Module):
         mod_features  : Number of features D of the embeddings of the noise level and of the date.
         head_channels : Number of channels of the convolutional head, without head if 0.
         head_blocks   : Number of residual blocks of the convolutional head.
+        head_residual : Whether the head sees the noisy states minus the ViT output, small enough for bfloat16.
         config_vit    : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
     """
 
@@ -110,6 +111,7 @@ class Backbone(nn.Module):
         mod_features: int = 256,
         head_channels: int = 0,
         head_blocks: int = 1,
+        head_residual: bool = False,
         **config_vit: Any,
     ) -> None:
         super().__init__()
@@ -146,6 +148,7 @@ class Backbone(nn.Module):
 
         # A single level U-Net is a stack of modulated residual convolutions, given the noisy states and the ViT output
         self.head = None
+        self.head_residual = head_residual
         if head_channels > 0:
             self.head = UNet(
                 in_channels=2 * C,
@@ -176,7 +179,10 @@ class Backbone(nn.Module):
         if self.head is None:
             return y
 
-        return y + self.head(torch.cat([x_t, y], dim=1), mod, cond=mesh)
+        # The noise left by the ViT is a small difference of large values, lost in bfloat16 unless subtracted first
+        z = x_t - y if self.head_residual else x_t
+
+        return y + self.head(torch.cat([z, y], dim=1), mod, cond=mesh)
 
 
 def create_denoiser(
