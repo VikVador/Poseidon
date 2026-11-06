@@ -92,6 +92,23 @@ class Float32Linear(nn.Linear):
             return super().forward(x.float())
 
 
+class Float32Conv2d(nn.Conv2d):
+    r"""Creates a convolution computed in float32, even under autocast."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        r"""Apply the convolution in float32.
+
+        Arguments:
+            x : Inputs (B, C_i, Y, X).
+
+        Returns:
+            y : Outputs (B, C_o, Y, X), in float32.
+        """
+
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return super().forward(x.float())
+
+
 class Backbone(nn.Module):
     r"""Creates the network of the denoiser, a ViT modulated by the noise level and the date, given the sin/cos mesh.
 
@@ -102,7 +119,6 @@ class Backbone(nn.Module):
         mod_features  : Number of features D of the embeddings of the noise level and of the date.
         head_channels : Number of channels of the convolutional head, without head if 0.
         head_blocks   : Number of residual blocks of the convolutional head.
-        head_residual : Whether the head sees the noisy states minus the ViT output, small enough for bfloat16.
         config_vit    : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
     """
 
@@ -111,7 +127,6 @@ class Backbone(nn.Module):
         mod_features: int = 256,
         head_channels: int = 0,
         head_blocks: int = 1,
-        head_residual: bool = False,
         **config_vit: Any,
     ) -> None:
         super().__init__()
@@ -148,7 +163,6 @@ class Backbone(nn.Module):
 
         # A single level U-Net is a stack of modulated residual convolutions, given the noisy states and the ViT output
         self.head = None
-        self.head_residual = head_residual
         if head_channels > 0:
             self.head = UNet(
                 in_channels=2 * C,
@@ -158,6 +172,15 @@ class Backbone(nn.Module):
                 hid_channels=[head_channels],
                 hid_blocks=[head_blocks],
                 spatial=2,
+            )
+
+            # The first convolution sees the small noise as differences between neighbouring pixels, in float32
+            in_proj = self.head.in_proj
+            self.head.in_proj = Float32Conv2d(
+                in_proj.in_channels,
+                in_proj.out_channels,
+                in_proj.kernel_size,
+                padding=in_proj.padding,
             )
 
     def forward(self, x_t: Tensor, c_time: Tensor, date: Tensor) -> Tensor:
@@ -179,10 +202,7 @@ class Backbone(nn.Module):
         if self.head is None:
             return y
 
-        # The noise left by the ViT is a small difference of large values, lost in bfloat16 unless subtracted first
-        z = x_t - y if self.head_residual else x_t
-
-        return y + self.head(torch.cat([z, y], dim=1), mod, cond=mesh)
+        return y + self.head(torch.cat([x_t, y], dim=1), mod, cond=mesh)
 
 
 def create_denoiser(

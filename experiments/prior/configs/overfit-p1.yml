@@ -52,4 +52,3 @@ Model:
     "rope"            : [true]
     "head_channels"   : [0]
     "head_blocks"     : [2]
-    "head_residual"   : [false]
