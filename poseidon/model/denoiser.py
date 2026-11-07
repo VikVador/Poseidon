@@ -247,6 +247,24 @@ def create_denoiser(
     return denoiser
 
 
+def load_matching_weights(model: nn.Module, state: dict[str, Tensor]) -> list[str]:
+    r"""Load the weights of a state whose shapes match the model, the others keeping their initialization.
+
+    Arguments:
+        model : Model to load the weights into.
+        state : Saved weights, e.g. of a checkpoint with another patch size.
+
+    Returns:
+        skipped : Names of the weights of the model left at their initialization.
+    """
+
+    shapes = {name: weight.shape for name, weight in model.state_dict().items()}
+    matching = {name: weight for name, weight in state.items() if shapes.get(name) == weight.shape}
+    model.load_state_dict(matching, strict=False)
+
+    return sorted(set(shapes) - set(matching))
+
+
 def noise_time(schedule: Schedule, sigma: Tensor, iterations: int = 64) -> Tensor:
     r"""Find the times of noise levels σ/α, by bisection since the noise level increases with time.
 

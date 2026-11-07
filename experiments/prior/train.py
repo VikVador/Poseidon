@@ -29,7 +29,7 @@ from poseidon.config import PATH_DAYS, PATH_MODELS
 from poseidon.data.dataloader import get_dataloaders
 from poseidon.data.dataset import SPLITS
 from poseidon.data.weights import get_weights_date, get_weights_loss
-from poseidon.model import create_denoiser, loss_denoiser, noise_time
+from poseidon.model import create_denoiser, load_matching_weights, loss_denoiser, noise_time
 from poseidon.tools import (
     generate_run_name,
     get_wandb_hyperparameters,
@@ -218,8 +218,19 @@ def training(
     # The network only sees log(σ), so a checkpoint can be fine-tuned on the noise levels of another schedule
     if checkpoint_name is not None:
         config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization")}
+
+    # A checkpoint of another patch size gives every weight but the projections of the tokens, which are new
+    patch_changed = checkpoint_name is not None and config["patch_size"] != config_model["patch_size"]
+    if patch_changed:
+        config |= {key: config_model[key] for key in ("patch_size", "checkpointing") if key in config_model}
+
     model  = create_denoiser(**config).to(device)
-    if checkpoint_name is not None:
+    if patch_changed:
+        state   = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
+        skipped = load_matching_weights(model, state)
+        assert all(".in_proj." in name or ".out_proj." in name for name in skipped), f"ERROR - Only the projections of the tokens can change with the patch size, got {skipped}."
+        model.train()
+    elif checkpoint_name is not None:
         model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
 
     weights = get_weights_loss(device=device)

@@ -5,7 +5,7 @@ import torch
 from azula.denoise import KarrasDenoiser
 from azula.noise import RectifiedSchedule, VESchedule
 
-from poseidon.model import LogitSchedule, loss_denoiser, noise_time
+from poseidon.model import LogitSchedule, load_matching_weights, loss_denoiser, noise_time
 
 
 class Identity(torch.nn.Module):
@@ -89,3 +89,33 @@ def test_noise_time_edge() -> None:
     t = noise_time(schedule, torch.tensor(1.0, dtype=torch.float64))
 
     assert torch.isclose(t, torch.tensor(0.5, dtype=torch.float64))
+
+
+def test_load_matching_weights_typical() -> None:
+    r"""Determines if it loads the weights of the same shape and leaves the input projection of another size."""
+
+    source = torch.nn.ModuleDict({
+        "in_proj": torch.nn.Linear(8, 4),
+        "block": torch.nn.Linear(4, 4),
+    })
+    target = torch.nn.ModuleDict({
+        "in_proj": torch.nn.Linear(2, 4),
+        "block": torch.nn.Linear(4, 4),
+    })
+    in_proj = target["in_proj"].weight.clone()
+
+    skipped = load_matching_weights(target, source.state_dict())
+
+    assert skipped == ["in_proj.weight"]
+    assert torch.equal(target["block"].weight, source["block"].weight)
+    assert torch.equal(target["in_proj"].bias, source["in_proj"].bias)
+    assert torch.equal(target["in_proj"].weight, in_proj)
+
+
+def test_load_matching_weights_edge() -> None:
+    r"""Determines if a state of the same architecture leaves no weight at its initialization."""
+
+    source, target = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
+
+    assert load_matching_weights(target, source.state_dict()) == []
+    assert torch.equal(target.weight, source.weight)
