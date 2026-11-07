@@ -228,7 +228,7 @@ def training(
     model  = create_denoiser(**config).to(device)
     if architecture_changed:
         state    = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
-        prefixes = {"vit.": "unet.bottleneck."} if config.get("encoder_channels") and not any(name.startswith("unet.") for name in state) else None
+        prefixes = {"backbone.vit.": "backbone.unet.bottleneck."} if config.get("encoder_channels") and not any(".unet." in name for name in state) else None
         skipped  = load_matching_weights(model, state, prefixes)
         assert not any(".blocks." in name and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the ViT must come from the checkpoint, got {skipped}."
         print(f"Initialized layers: {sorted({name.rsplit('.', 1)[0] for name in skipped})}")
