@@ -160,3 +160,24 @@ def test_backbone_unet_typical() -> None:
     assert torch.equal(
         uvit.unet.bottleneck.blocks[0].ffn[0].weight, vit.vit.blocks[0].ffn[0].weight
     )
+
+
+@pytest.mark.integration
+def test_backbone_date_channels_typical() -> None:
+    r"""Determines if the date in channels changes the output while the modulation only sees the noise level."""
+
+    config = {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
+    backbone = Backbone(mod_features=64, head_channels=8, date_channels=True, **config)
+    x_t, c_time = torch.randn(1, C, Y, X), torch.zeros(1)
+
+    # The zero initialization of the gates hides the inputs, which random gates reveal
+    for module in backbone.modules():
+        if hasattr(module, "ada_zero") and module.ada_zero is not None:
+            torch.nn.init.normal_(module.ada_zero[0].bias)
+
+    winter = backbone(x_t, c_time, torch.tensor([[0.0, 1.0]]))
+    summer = backbone(x_t, c_time, torch.tensor([[0.0, -1.0]]))
+
+    assert backbone.embedding_date is None
+    assert winter.shape == x_t.shape
+    assert not torch.allclose(winter, summer)

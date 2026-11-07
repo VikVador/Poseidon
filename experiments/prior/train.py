@@ -219,9 +219,9 @@ def training(
     if checkpoint_name is not None:
         config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization")}
 
-    # A checkpoint of another patch size or without U-Net gives the blocks of its ViT, the new layers being initialized
-    architecture = ("patch_size", "encoder_channels", "encoder_blocks", "checkpointing")
-    architecture_changed = checkpoint_name is not None and any(config.get(key) != config_model.get(key) for key in architecture[:2])
+    # A checkpoint of another architecture gives the blocks of its ViT, the new layers being initialized
+    architecture = ("patch_size", "encoder_channels", "date_channels", "mod_features", "encoder_blocks", "checkpointing")
+    architecture_changed = checkpoint_name is not None and any(config.get(key) != config_model.get(key) for key in architecture[:4])
     if architecture_changed:
         config |= {key: config_model[key] for key in architecture if key in config_model}
 
@@ -230,7 +230,7 @@ def training(
         state    = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
         prefixes = {"vit.": "unet.bottleneck."} if config.get("encoder_channels") and not any(name.startswith("unet.") for name in state) else None
         skipped  = load_matching_weights(model, state, prefixes)
-        assert not any(".blocks." in name and ("vit." in name or "bottleneck." in name) for name in skipped), f"ERROR - The blocks of the ViT must come from the checkpoint, got {skipped}."
+        assert not any(".blocks." in name and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the ViT must come from the checkpoint, got {skipped}."
         print(f"Initialized layers: {sorted({name.rsplit('.', 1)[0] for name in skipped})}")
         model.train()
     elif checkpoint_name is not None:

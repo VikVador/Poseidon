@@ -140,6 +140,7 @@ class Backbone(nn.Module):
         head_blocks      : Number of residual blocks of the convolutional head.
         encoder_channels : Number of channels of each level of the U-Net around the ViT, without U-Net if empty.
         encoder_blocks   : Number of residual blocks of each level of the U-Net.
+        date_channels    : Whether the date enters as two constant channels next to the mesh, instead of modulating.
         config_vit       : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
     """
 
@@ -150,6 +151,7 @@ class Backbone(nn.Module):
         head_blocks: int = 1,
         encoder_channels: Sequence[int] = (),
         encoder_blocks: int = 2,
+        date_channels: bool = False,
         **config_vit: Any,
     ) -> None:
         super().__init__()
@@ -164,17 +166,22 @@ class Backbone(nn.Module):
             nn.Linear(mod_features, mod_features),
         )
 
-        self.embedding_date = nn.Sequential(
-            nn.Linear(2, mod_features),
-            nn.SiLU(),
-            nn.Linear(mod_features, mod_features),
-        )
+        # The date modulates with the noise level, or enters next to the mesh so that the modulation is the noise alone
+        self.date_channels = date_channels
+        self.embedding_date = None
+        if not date_channels:
+            self.embedding_date = nn.Sequential(
+                nn.Linear(2, mod_features),
+                nn.SiLU(),
+                nn.Linear(mod_features, mod_features),
+            )
+        cond_channels = len(self.mesh) + 2 * date_channels
 
         # The U-Net gives the mesh to its first convolution, the ViT then only sees its features
         vit = ViT(
             in_channels=encoder_channels[-1] if encoder_channels else C,
             out_channels=encoder_channels[-1] if encoder_channels else C,
-            cond_channels=0 if encoder_channels else len(self.mesh),
+            cond_channels=0 if encoder_channels else cond_channels,
             mod_features=mod_features,
             spatial=2,
             **config_vit,
@@ -190,7 +197,7 @@ class Backbone(nn.Module):
             self.unet = UNet(
                 in_channels=C,
                 out_channels=C,
-                cond_channels=len(self.mesh),
+                cond_channels=cond_channels,
                 mod_features=mod_features,
                 hid_channels=list(encoder_channels),
                 hid_blocks=[encoder_blocks] * len(encoder_channels),
@@ -207,7 +214,7 @@ class Backbone(nn.Module):
             self.head = UNet(
                 in_channels=2 * C,
                 out_channels=C,
-                cond_channels=len(self.mesh),
+                cond_channels=cond_channels,
                 mod_features=mod_features,
                 hid_channels=[head_channels],
                 hid_blocks=[head_blocks],
@@ -229,14 +236,21 @@ class Backbone(nn.Module):
             y : Output (B, C, Y, X).
         """
 
-        mesh = self.mesh.expand(len(x_t), *self.mesh.shape).to(x_t)
-        mod = self.embedding(c_time) + self.embedding_date(date.to(x_t))
-        y = self.vit(x_t, mod, cond=mesh) if self.unet is None else self.unet(x_t, mod, cond=mesh)
+        cond = self.mesh.expand(len(x_t), *self.mesh.shape).to(x_t)
+        mod = self.embedding(c_time)
+
+        if self.date_channels:
+            date = date.to(x_t)[:, :, None, None].expand(-1, -1, *x_t.shape[-2:])
+            cond = torch.cat([cond, date], dim=1)
+        else:
+            mod = mod + self.embedding_date(date.to(x_t))
+
+        y = self.vit(x_t, mod, cond=cond) if self.unet is None else self.unet(x_t, mod, cond=cond)
 
         if self.head is None:
             return y
 
-        return y + self.head(torch.cat([x_t, y], dim=1), mod, cond=mesh)
+        return y + self.head(torch.cat([x_t, y], dim=1), mod, cond=cond)
 
 
 def create_denoiser(
