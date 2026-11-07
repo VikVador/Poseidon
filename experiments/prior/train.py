@@ -219,16 +219,19 @@ def training(
     if checkpoint_name is not None:
         config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization")}
 
-    # A checkpoint of another patch size gives every weight but the projections of the tokens, which are new
-    patch_changed = checkpoint_name is not None and config["patch_size"] != config_model["patch_size"]
-    if patch_changed:
-        config |= {key: config_model[key] for key in ("patch_size", "checkpointing") if key in config_model}
+    # A checkpoint of another patch size or without U-Net gives the blocks of its ViT, the new layers being initialized
+    architecture = ("patch_size", "encoder_channels", "encoder_blocks", "checkpointing")
+    architecture_changed = checkpoint_name is not None and any(config.get(key) != config_model.get(key) for key in architecture[:2])
+    if architecture_changed:
+        config |= {key: config_model[key] for key in architecture if key in config_model}
 
     model  = create_denoiser(**config).to(device)
-    if patch_changed:
-        state   = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
-        skipped = load_matching_weights(model, state)
-        assert all(".in_proj." in name or ".out_proj." in name for name in skipped), f"ERROR - Only the projections of the tokens can change with the patch size, got {skipped}."
+    if architecture_changed:
+        state    = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
+        prefixes = {"vit.": "unet.bottleneck."} if config.get("encoder_channels") and not any(name.startswith("unet.") for name in state) else None
+        skipped  = load_matching_weights(model, state, prefixes)
+        assert not any(".blocks." in name and ("vit." in name or "bottleneck." in name) for name in skipped), f"ERROR - The blocks of the ViT must come from the checkpoint, got {skipped}."
+        print(f"Initialized layers: {sorted({name.rsplit('.', 1)[0] for name in skipped})}")
         model.train()
     elif checkpoint_name is not None:
         model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
@@ -237,7 +240,7 @@ def training(
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
-    run_name      = generate_run_name(f"PRIOR_hc{config['hid_channels']}_hb{config['hid_blocks']}_ps{config['patch_size']}_hd{config.get('head_channels', 0)}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRIOR_hc{config['hid_channels']}_hb{config['hid_blocks']}_ps{config['patch_size']}_hd{config.get('head_channels', 0)}" + ("_unet" if config.get("encoder_channels") else ""), previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # The exponential moving average of the weights is the model used for sampling

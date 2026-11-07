@@ -1,11 +1,19 @@
 r"""Tests for poseidon.model."""
 
+import pytest
 import torch
 
 from azula.denoise import KarrasDenoiser
 from azula.noise import RectifiedSchedule, VESchedule
 
-from poseidon.model import LogitSchedule, load_matching_weights, loss_denoiser, noise_time
+from poseidon.data import C, X, Y
+from poseidon.model import (
+    Backbone,
+    LogitSchedule,
+    load_matching_weights,
+    loss_denoiser,
+    noise_time,
+)
 
 
 class Identity(torch.nn.Module):
@@ -119,3 +127,36 @@ def test_load_matching_weights_edge() -> None:
 
     assert load_matching_weights(target, source.state_dict()) == []
     assert torch.equal(target.weight, source.weight)
+
+
+def test_load_matching_weights_prefixes() -> None:
+    r"""Determines if it renames the prefixes of the state, e.g. a ViT moved into the bottleneck of a U-Net."""
+
+    source = torch.nn.ModuleDict({"vit": torch.nn.Linear(4, 4)})
+    target = torch.nn.ModuleDict({
+        "unet": torch.nn.ModuleDict({"bottleneck": torch.nn.Linear(4, 4)})
+    })
+
+    skipped = load_matching_weights(target, source.state_dict(), {"vit.": "unet.bottleneck."})
+
+    assert skipped == []
+    assert torch.equal(target["unet"]["bottleneck"].weight, source["vit"].weight)
+
+
+@pytest.mark.integration
+def test_backbone_unet_typical() -> None:
+    r"""Determines if the U-ViT keeps the shape of the states and reuses the blocks of a plain ViT."""
+
+    config = {"hid_channels": 64, "hid_blocks": 2, "attention_heads": 4, "patch_size": 2}
+    vit = Backbone(mod_features=16, **config)
+    uvit = Backbone(mod_features=16, encoder_channels=[16, 32], encoder_blocks=1, **config)
+
+    skipped = load_matching_weights(uvit, vit.state_dict(), {"vit.": "unet.bottleneck."})
+    x_t = torch.randn(2, C, Y, X)
+    y = uvit(x_t, torch.zeros(2), torch.zeros(2, 2))
+
+    assert y.shape == x_t.shape
+    assert not any("bottleneck.blocks." in name for name in skipped)
+    assert torch.equal(
+        uvit.unet.bottleneck.blocks[0].ffn[0].weight, vit.vit.blocks[0].ffn[0].weight
+    )
