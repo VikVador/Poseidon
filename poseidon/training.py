@@ -2,12 +2,15 @@ r"""Tools to resume a training on Slurm."""
 
 __all__ = [
     "get_run_id",
+    "stale_copies",
     "submit_resume",
 ]
 
 import os
 import re
 import subprocess
+
+from pathlib import Path
 
 # fmt: off
 #
@@ -77,3 +80,22 @@ def submit_resume(restarts: int) -> None:
         env=env,
         check=True,
     )
+
+
+def stale_copies(cache: str, running: set[str]) -> list[Path]:
+    r"""Find the copies of the arrays in memory left on this node by jobs that no longer run.
+
+    A job killed by scancel may not clean its copy, which then holds the memory of the node until the next job.
+
+    Arguments:
+        cache   : Prefix of the copies, e.g. '/dev/shm/poseidon', each copy being '<cache>-<job id>'.
+        running : Job IDs of the jobs still running or pending.
+
+    Returns:
+        paths : Copies whose job is not in running.
+    """
+
+    prefix = Path(cache)
+    copies = prefix.parent.glob(f"{prefix.name}-*") if prefix.parent.exists() else []
+
+    return sorted(p for p in copies if p.name.removeprefix(f"{prefix.name}-") not in running)

@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import torch
 import torch.distributed as dist
@@ -36,7 +37,7 @@ from poseidon.tools import (
     load_configuration,
     schedule_training,
 )
-from poseidon.training import get_run_id, submit_resume
+from poseidon.training import get_run_id, stale_copies, submit_resume
 
 # fmt: off
 #
@@ -62,6 +63,10 @@ def copy_days(cache: str | None, local_rank: int, is_distributed: bool) -> Path:
     # The copy belongs to the job, and the memory of the node is given back when it ends, even at its time limit
     path = Path(f"{cache}-{os.environ.get('SLURM_JOB_ID', 'local')}")
     if local_rank == 0:
+        # The copies of jobs killed before their cleanup are removed first, so that the memory never fills up
+        jobs = subprocess.run(["squeue", "--me", "--noheader", "--format=%A"], capture_output=True, text=True).stdout.split()
+        for stale in stale_copies(cache, set(jobs)):
+            shutil.rmtree(stale, ignore_errors=True)
         atexit.register(shutil.rmtree, path, ignore_errors=True)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         path.mkdir(parents=True, exist_ok=True)
