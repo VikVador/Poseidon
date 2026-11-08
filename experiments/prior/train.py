@@ -232,7 +232,7 @@ def training(
         skipped  = load_matching_weights(model, state, prefixes)
         # New blocks of a deeper ViT start as the identity (zero gates), the blocks of the checkpoint must all be loaded
         renamed = {name.replace(*next(iter(prefixes.items())), 1) if prefixes else name for name in state}
-        assert not any(name in renamed and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the checkpoint must be loaded, got {skipped}."
+        assert not any(name in renamed and (".vit." in name or ".bottleneck." in name) and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the ViT of the checkpoint must be loaded, got {skipped}."
         print(f"Initialized layers: {sorted({name.rsplit('.', 1)[0] for name in skipped})}")
         model.train()
     elif checkpoint_name is not None:
