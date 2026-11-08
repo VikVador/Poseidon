@@ -252,15 +252,16 @@ def plot_maps(
             ax = axes[r, c]
             if per_panel:
                 norm = color_limits(field, var)
+                # The limits go in the top-right corner of the panel, which is land on the northwestern shelf
                 ax.text(
                     0.98,
-                    0.04,
+                    0.95,
                     f"{norm.vmin:.3g} – {norm.vmax:.3g}",
                     transform=ax.transAxes,
                     ha="right",
-                    va="bottom",
-                    fontsize=7,
-                    color=GREY,
+                    va="top",
+                    fontsize=9,
+                    color="black",
                 )
             image = ax.pcolormesh(
                 longitude,
