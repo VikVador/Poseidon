@@ -262,6 +262,7 @@ def plot_maps(
                     va="top",
                     fontsize=9,
                     color="black",
+                    bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": "none", "alpha": 0.85},
                 )
             image = ax.pcolormesh(
                 longitude,
