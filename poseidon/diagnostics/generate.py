@@ -10,7 +10,7 @@ import torch
 from azula.denoise import KarrasDenoiser
 from azula.guidance import MMPSDenoiser
 from azula.linalg.covariance import IsotropicCovariance
-from azula.sample import DDIMSampler, zABSampler
+from azula.sample import DDIMSampler, PCSampler, zABSampler
 from collections.abc import Callable
 from omegaconf import OmegaConf
 from shaggy.tools import load_config, load_weights
@@ -54,19 +54,23 @@ def generate(
     iterations: int = 1,
     order: int = 3,
     eta: float = 0.0,
+    corrections: int = 0,
+    delta: float = 0.01,
 ) -> Tensor:
     r"""Generate states from the prior p(x | d), or from the posterior p(x | y, d) with MMPS.
 
     Arguments:
-        denoiser   : Denoiser of the states.
-        dates      : Date string 'YYYY-MM-DD' of each state to generate, one state per date.
-        steps      : Number of steps of the Adams-Bashforth sampler.
-        batch_size : Number of states generated at once.
-        y          : Whitened observations (D,), None for the prior.
-        A          : Whitened observation operator, (B, C, Y, X) to (B, D), with y ~ N(A(x), I).
-        iterations : Number of GMRES iterations of MMPS.
-        order      : Order of the Adams-Bashforth sampler.
-        eta        : Stochasticity of the DDIM sampler used instead when positive, 1 for DDPM.
+        denoiser    : Denoiser of the states.
+        dates       : Date string 'YYYY-MM-DD' of each state to generate, one state per date.
+        steps       : Number of steps of the Adams-Bashforth sampler.
+        batch_size  : Number of states generated at once.
+        y           : Whitened observations (D,), None for the prior.
+        A           : Whitened observation operator, (B, C, Y, X) to (B, D), with y ~ N(A(x), I).
+        iterations  : Number of GMRES iterations of MMPS.
+        order       : Order of the Adams-Bashforth sampler.
+        eta         : Stochasticity of the DDIM sampler used instead when positive, 1 for DDPM.
+        corrections : Langevin corrections per step of the predictor-corrector sampler, used instead if positive.
+        delta       : Amplitude of the corrections, in [0, 1].
 
     Returns:
         x : Standardized states (len(dates), C, Y, X), in float32 on the device of the denoiser.
@@ -82,7 +86,11 @@ def generate(
         )
 
     # The deterministic multistep sampler of the paper, or a stochastic one that corrects the errors of the denoiser
-    if eta > 0:
+    if corrections > 0:
+        sampler = PCSampler(
+            denoiser, corrections=corrections, delta=delta, steps=steps, silent=True
+        )
+    elif eta > 0:
         sampler = DDIMSampler(denoiser, eta=eta, steps=steps, silent=True)
     else:
         sampler = zABSampler(denoiser, order=order, steps=steps, silent=True)
