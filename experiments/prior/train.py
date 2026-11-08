@@ -220,8 +220,8 @@ def training(
         config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization")}
 
     # A checkpoint of another architecture gives the blocks of its ViT, the new layers being initialized
-    architecture = ("patch_size", "encoder_channels", "date_channels", "mod_features", "encoder_blocks", "checkpointing")
-    architecture_changed = checkpoint_name is not None and any(config.get(key) != config_model.get(key) for key in architecture[:4])
+    architecture = ("patch_size", "encoder_channels", "date_channels", "mod_features", "hid_blocks", "encoder_blocks", "checkpointing")
+    architecture_changed = checkpoint_name is not None and any(config.get(key) != config_model.get(key) for key in architecture[:5])
     if architecture_changed:
         config |= {key: config_model[key] for key in architecture if key in config_model}
 
@@ -230,7 +230,9 @@ def training(
         state    = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
         prefixes = {"backbone.vit.": "backbone.unet.bottleneck."} if config.get("encoder_channels") and not any(".unet." in name for name in state) else None
         skipped  = load_matching_weights(model, state, prefixes)
-        assert not any(".blocks." in name and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the ViT must come from the checkpoint, got {skipped}."
+        # New blocks of a deeper ViT start as the identity (zero gates), the blocks of the checkpoint must all be loaded
+        renamed = {name.replace(*next(iter(prefixes.items())), 1) if prefixes else name for name in state}
+        assert not any(name in renamed and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the checkpoint must be loaded, got {skipped}."
         print(f"Initialized layers: {sorted({name.rsplit('.', 1)[0] for name in skipped})}")
         model.train()
     elif checkpoint_name is not None:
@@ -347,6 +349,10 @@ def training(
     loss_validation_best     = float("inf") if state is None else state["loss_validation_best"]
     times_validation         = noise_time(model.schedule, torch.tensor(SIGMAS_VALIDATION, device=device))
 
+    # The training noise levels can be restricted to the range where the structures form, the schedule being unchanged
+    sigma_train = config_training.get("sigma_train")
+    times_train = None if sigma_train is None else noise_time(model.schedule, torch.tensor(sigma_train, device=device))
+
     # Waiting for processes to be ready
     if is_distributed:
         dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
@@ -354,7 +360,8 @@ def training(
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss
-        loss = forward_loss(model_loss, batch, weights, device, precision)
+        t    = None if times_train is None else times_train[0] + (times_train[1] - times_train[0]) * torch.rand(batch_size_per_gpu, device=device)
+        loss = forward_loss(model_loss, batch, weights, device, precision, t)
         samples_seen += samples_per_step
 
         # Gradient accumulation
