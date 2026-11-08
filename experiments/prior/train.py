@@ -349,8 +349,10 @@ def training(
     loss_validation_best     = float("inf") if state is None else state["loss_validation_best"]
     times_validation         = noise_time(model.schedule, torch.tensor(SIGMAS_VALIDATION, device=device))
 
-    # The training noise levels can be restricted to the range where the structures form, the schedule being unchanged
+    # A fraction of the training noise levels can be drawn in the range where the structures form, the others over
+    # the whole schedule, so that the high noise levels the sampling starts from are not forgotten
     sigma_train = config_training.get("sigma_train")
+    fraction    = config_training.get("sigma_train_fraction", 1.0)
     times_train = None if sigma_train is None else noise_time(model.schedule, torch.tensor(sigma_train, device=device))
 
     # Waiting for processes to be ready
@@ -360,7 +362,10 @@ def training(
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss
-        t    = None if times_train is None else times_train[0] + (times_train[1] - times_train[0]) * torch.rand(batch_size_per_gpu, device=device)
+        t = None
+        if times_train is not None:
+            t = times_train[0] + (times_train[1] - times_train[0]) * torch.rand(batch_size_per_gpu, device=device)
+            t = torch.where(torch.rand_like(t) < fraction, t, torch.rand_like(t))
         loss = forward_loss(model_loss, batch, weights, device, precision, t)
         samples_seen += samples_per_step
 
