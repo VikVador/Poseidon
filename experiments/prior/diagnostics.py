@@ -27,6 +27,9 @@ from poseidon.diagnostics.generate import generate, load_denoiser
 from poseidon.diagnostics.metrics import wasserstein
 from poseidon.tools import freeze_modules, load_configuration
 
+# Variables whose panels each get their own colour scale, so that their structures stand out
+PER_PANEL = ("DOX", "votemper")
+
 
 # fmt: off
 #
@@ -84,7 +87,7 @@ def diagnose_prior(checkpoint: str, config_prior: dict, config_wandb: dict) -> N
                 for d, x, g in zip(days_shown, x_shown, g_shown, strict=True)
             }
             name = f"samples_{var}_{level}"
-            save(plot_maps(maps, var, title=f"{NAMES[var]} ({depth_label(var, level)})"), folder / name)
+            save(plot_maps(maps, var, title=f"{NAMES[var]} ({depth_label(var, level)})", per_panel=var in PER_PANEL), folder / name)
             images[f"Prior/Samples {var} ({depth_label(var, level)})"] = wandb.Image(str(folder / f"{name}.png"))
 
     # Seasonal means of the generated states and of the days of the simulation, at the same dates

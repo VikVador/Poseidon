@@ -222,18 +222,22 @@ def _maps(rows: int, columns: int) -> tuple[plt.Figure, np.ndarray]:
 
 
 def plot_maps(
-    maps: dict[str, dict[str, np.ndarray]], var: str, title: str | None = None
+    maps: dict[str, dict[str, np.ndarray]],
+    var: str,
+    title: str | None = None,
+    per_panel: bool = False,
 ) -> plt.Figure:
     r"""Plot fields of a variable on a grid of maps, each row sharing the colour scale of its first panel.
 
     Arguments:
-        maps  : Fields (Y, X) in physical units, NaN on land, keyed by the label of their row (e.g. a date or a depth)
-                and by the title of their column. The first column is the reference (e.g. the simulation).
-        var   : Name of the variable.
-        title : Title of the figure.
+        maps      : Fields (Y, X) in physical units, NaN on land, keyed by the label of their row (e.g. a date or a
+                    depth) and by the title of their column. The first column is the reference (e.g. the simulation).
+        var       : Name of the variable.
+        title     : Title of the figure.
+        per_panel : Whether each panel gets its own colour scale, to show its structures, with its limits written in it.
 
     Returns:
-        figure : Grid of maps, with one colorbar per row.
+        figure : Grid of maps, with one colorbar per row (or the limits in each panel).
     """
 
     latitude, longitude, _ = get_coordinates()
@@ -246,6 +250,18 @@ def plot_maps(
 
         for c, field in enumerate(fields):
             ax = axes[r, c]
+            if per_panel:
+                norm = color_limits(field, var)
+                ax.text(
+                    0.98,
+                    0.04,
+                    f"{norm.vmin:.3g} – {norm.vmax:.3g}",
+                    transform=ax.transAxes,
+                    ha="right",
+                    va="bottom",
+                    fontsize=7,
+                    color=GREY,
+                )
             image = ax.pcolormesh(
                 longitude,
                 latitude,
@@ -264,9 +280,14 @@ def plot_maps(
         axes[r, 0].annotate(
             row, xy=(-0.34, 0.5), xycoords="axes fraction", rotation=90, ha="center", va="center"
         )
-        _colorbar(figure, image, axes[r, :].tolist(), fields, f"[{UNITS[var]}]")
+        if not per_panel:
+            _colorbar(figure, image, axes[r, :].tolist(), fields, f"[{UNITS[var]}]")
 
-    figure.suptitle(title or NAMES[var], fontsize=11)
+    # Without colorbars, the unit goes into the title
+    title = title or NAMES[var]
+    figure.suptitle(
+        f"{title} [{UNITS[var]}], scale of each panel" if per_panel else title, fontsize=11
+    )
 
     return figure
 
