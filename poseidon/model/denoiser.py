@@ -141,6 +141,8 @@ class Backbone(nn.Module):
         encoder_channels : Number of channels of each level of the U-Net around the ViT, without U-Net if empty.
         encoder_blocks   : Number of residual blocks of each level of the U-Net.
         date_channels    : Whether the date enters as two constant channels next to the mesh, instead of modulating.
+        token_channels   : Features of the projection of the patches, before a linear layer to the width of the
+                           blocks, 0 to project directly onto that width.
         config_vit       : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
     """
 
@@ -152,6 +154,7 @@ class Backbone(nn.Module):
         encoder_channels: Sequence[int] = (),
         encoder_blocks: int = 2,
         date_channels: bool = False,
+        token_channels: int = 0,
         **config_vit: Any,
     ) -> None:
         super().__init__()
@@ -190,6 +193,13 @@ class Backbone(nn.Module):
         # A small noise on states of order 1 is lost in bfloat16, so the states enter the tokens in float32, which
         # then keep a residual stream in float32
         vit.in_proj = Float32Linear(vit.in_proj.in_features, vit.in_proj.out_features)
+
+        # The patches can go through a narrower or wider projection than the blocks, to measure the loss of information
+        if token_channels > 0:
+            vit.in_proj = nn.Sequential(
+                Float32Linear(vit.in_proj.in_features, token_channels),
+                nn.Linear(token_channels, vit.in_proj.out_features),
+            )
 
         self.vit, self.unet = vit, None
         if encoder_channels:

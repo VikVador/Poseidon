@@ -181,3 +181,19 @@ def test_backbone_date_channels_typical() -> None:
     assert backbone.embedding_date is None
     assert winter.shape == x_t.shape
     assert not torch.allclose(winter, summer)
+
+
+@pytest.mark.integration
+def test_backbone_token_channels_typical() -> None:
+    r"""Determines if a projection of the patches narrower than the blocks keeps the shape of the states."""
+
+    config = {"hid_channels": 64, "hid_blocks": 1, "attention_heads": 4, "patch_size": 2}
+    backbone = Backbone(
+        mod_features=16, encoder_channels=[16, 32], encoder_blocks=1, token_channels=24, **config
+    )
+    x_t = torch.randn(1, C, Y, X)
+
+    y = backbone(x_t, torch.zeros(1), torch.zeros(1, 2))
+
+    assert y.shape == x_t.shape
+    assert backbone.unet.bottleneck.in_proj[0].out_features == 24
