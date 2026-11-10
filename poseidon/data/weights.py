@@ -22,6 +22,7 @@ from poseidon.data import (
     DATASET_REGION,
     DATASET_VARIABLES_OCEAN,
     DATASET_VARIABLES_SURFACE,
+    Z,
 )
 
 
@@ -195,13 +196,16 @@ def get_weights_stats(
 
 
 def get_weights_loss(
+    kind: str = "level",
     *,
     dim: int = 1,
     device: torch.device | str | None = None,
 ) -> Tensor:
-    r"""Compute the weight of each sea pixel in the loss, such that every channel counts the same.
+    r"""Compute the weight of each sea pixel in the loss.
 
     Arguments:
+        kind   : 'level' (every channel counts the same), 'uniform' (every sea pixel counts the same) or 'column'
+                 (every water column of a variable counts the same, whatever its depth).
         dim    : Use 2 to add a leading batch dimension, 1 otherwise.
         device : Target device ("cpu" or "cuda").
 
@@ -209,8 +213,25 @@ def get_weights_loss(
         weights : Weights (C, Y, X), 0 on land, summing to 1.
     """
 
-    # The deep levels hold fewer sea pixels, so their pixels weigh more
+    # Security
+    assert kind in ("level", "uniform", "column"), (
+        f"ERROR - kind must be level, uniform or column, got {kind}."
+    )
+
     mask = get_weights_mask()
+    if kind == "uniform":
+        return _prepare(mask / mask.sum(), dim, device)
+
+    # The deep levels hold fewer sea pixels, so their pixels weigh more
     weights = mask / mask.sum((-2, -1), keepdim=True) / len(mask)
+
+    # Each ocean variable keeps its share of the loss, spread equally over its water columns, then over their levels,
+    # so that a shallow column near the coast counts as much as a deep one
+    if kind == "column":
+        for v in range(len(DATASET_VARIABLES_OCEAN)):
+            block = mask[v * Z : (v + 1) * Z]
+            depth = block.sum(0, keepdim=True)
+            columns = (depth > 0).sum()
+            weights[v * Z : (v + 1) * Z] = block / depth.clamp(min=1) / columns * Z / len(mask)
 
     return _prepare(weights, dim, device)

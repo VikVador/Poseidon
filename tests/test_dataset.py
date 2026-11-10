@@ -3,9 +3,9 @@ r"""Tests for poseidon.data."""
 import pytest
 import torch
 
-from poseidon.data import DATASET_DATES_EXCLUDED, C, X, Y
+from poseidon.data import DATASET_DATES_EXCLUDED, C, X, Y, Z
 from poseidon.data.dataset import PoseidonDataset, get_dates, untransform
-from poseidon.data.weights import get_weights_date
+from poseidon.data.weights import get_weights_date, get_weights_loss, get_weights_mask
 
 
 def test_untransform_typical() -> None:
@@ -58,3 +58,19 @@ def test_get_weights_date_edge() -> None:
 
     assert torch.allclose(last, torch.tensor([0.0, 1.0]), atol=1e-6)
     assert (last - first).norm() < 0.02
+
+
+@pytest.mark.integration
+def test_get_weights_loss_typical() -> None:
+    r"""Determines if every weighting sums to 1, is 0 on land, and gives the same weight to every water column."""
+
+    mask = get_weights_mask()
+    for kind in ("level", "uniform", "column"):
+        weights = get_weights_loss(kind)
+        assert torch.isclose(weights.sum(), torch.tensor(1.0))
+        assert torch.all(weights[mask == 0] == 0)
+
+    # Column weighting: the columns of the first ocean variable all hold the same total weight
+    columns = get_weights_loss("column")[:Z].sum(0)
+    values = columns[mask[0] > 0]
+    assert torch.allclose(values, values[0])
