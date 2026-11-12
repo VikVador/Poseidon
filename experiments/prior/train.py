@@ -243,9 +243,8 @@ def training(
     elif checkpoint_name is not None:
         model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
 
-    # The validation keeps the weights per level, so that runs trained with other weights stay comparable
-    weights          = get_weights_loss(device=device)
-    weights_training = get_weights_loss(config_training.get("loss_weighting", "level"), device=device)
+    # The validation uses the weights of the training, so that both losses measure the same thing
+    weights = get_weights_loss(config_training.get("loss_weighting", "level"), device=device)
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
@@ -373,7 +372,7 @@ def training(
         if times_train is not None:
             t = times_train[0] + (times_train[1] - times_train[0]) * torch.rand(batch_size_per_gpu, device=device)
             t = torch.where(torch.rand_like(t) < fraction, t, torch.rand_like(t))
-        loss = forward_loss(model_loss, batch, weights_training, device, precision, t)
+        loss = forward_loss(model_loss, batch, weights, device, precision, t)
         samples_seen += samples_per_step
 
         # Gradient accumulation
