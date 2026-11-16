@@ -98,7 +98,7 @@ def forward_loss(
         batch     : States and dates, from PoseidonDataset.
         weights   : Weight of each pixel in the loss (C, Y, X).
         device    : Target device.
-        precision : Data type of the computations of the network, bfloat16 or float32.
+        precision : Data type of the computations of the network, bfloat16, float16 or float32.
         t         : Times of the noise levels (B,), uniform if None.
 
     Returns:
@@ -345,6 +345,9 @@ def training(
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
 
+    # GPUs without fast bfloat16 (T4) run in float16, whose small gradients must be scaled to stay representable
+    scaler = torch.amp.GradScaler(device.type, enabled=precision == torch.float16)
+
     loss_accumulator         = 0.0
     loss_logging_accumulator = 0.0
     loss_training_window     = 0.0
@@ -384,9 +387,9 @@ def training(
 
         if is_distributed and not is_last_accumulation_step:
             with model_loss.no_sync():
-                loss.backward()
+                scaler.scale(loss).backward()
         else:
-            loss.backward()
+            scaler.scale(loss).backward()
 
         # Cleaning up memory
         del batch, loss
@@ -395,7 +398,7 @@ def training(
             continue
 
         # Optimization step
-        gradient_norm             = safe_gradient_step(optimizer=optimizer, grad_clip=1.0)
+        gradient_norm             = safe_gradient_step(optimizer=optimizer, grad_clip=1.0, scaler=scaler if scaler.is_enabled() else None)
         loss_logging_accumulator += loss_accumulator
         loss_training_window     += loss_accumulator
         updates_training_window  += 1
