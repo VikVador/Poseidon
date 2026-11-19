@@ -268,6 +268,10 @@ def training(
         assert state_path_resumed.exists(), f"ERROR - No optimizer state in {checkpoint_name}, use its last/ folder or resume_optimizer: false."
         state = load_state(state_path_resumed, device)
 
+        # Continuing a run also continues its average, unless the architecture changed
+        if not architecture_changed:
+            ema.load_state_dict(state["ema"])
+
     if rank == 0:
         wandb.init(
             **config_wandb,
