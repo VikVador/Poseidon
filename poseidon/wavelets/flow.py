@@ -22,16 +22,51 @@ COEFFICIENTS_AB = {
 class WaveletFlow(nn.Module):
     r"""Creates the emulator p(w_{t+1} | w_t, d): one flow per wavelet scale, sharing the flow time and the network.
 
+    The flow generates either the next state, or its increment divided by the standard deviation of the
+    increments of each channel, the next state being then x + scale * increment.
+
     Arguments:
         network   : Velocity network, e.g. WaveletUNet, mapping (current, interpolant, tau, date) to velocities.
         transform : Wavelet transform of the states.
+        channels  : Channels C of the states, to generate increments; None to generate the next state.
     """
 
-    def __init__(self, network: nn.Module, transform: WaveletTransform) -> None:
+    def __init__(
+        self, network: nn.Module, transform: WaveletTransform, channels: int | None = None
+    ) -> None:
         super().__init__()
 
         self.network = network
         self.transform = transform
+        self.increment = channels is not None
+        # Standard deviation of the daily increment of each channel, set from the training data before training
+        self.register_buffer("scale", torch.ones(channels or 1, 1, 1))
+
+    def target(self, x: Tensor, x_next: Tensor) -> Tensor:
+        r"""What the flow generates: the next state, or its normalized increment.
+
+        Arguments:
+            x      : Current states (B, C, Y, X).
+            x_next : Next states (B, C, Y, X).
+
+        Returns:
+            y : Generated fields (B, C, Y, X).
+        """
+
+        return (x_next - x) / self.scale if self.increment else x_next
+
+    def next_state(self, x: Tensor, y: Tensor) -> Tensor:
+        r"""Next states from the generated fields, inverse of target.
+
+        Arguments:
+            x : Current states (B, C, Y, X).
+            y : Generated fields (B, C, Y, X).
+
+        Returns:
+            x_next : Next states (B, C, Y, X).
+        """
+
+        return x + self.scale * y if self.increment else y
 
     def coefficients(self, x: Tensor) -> list[Tensor]:
         r"""Wavelet coefficients of states, the four sub-bands of each scale packed in the channels.
@@ -81,7 +116,7 @@ class WaveletFlow(nn.Module):
             loss : Mean over the scales, the sub-bands, the channels and the batch (Eq. 11 and 12), or (J,).
         """
 
-        current, target = self.coefficients(x), self.coefficients(x_next)
+        current, target = self.coefficients(x), self.coefficients(self.target(x, x_next))
         if tau is None:
             tau = torch.rand(len(x), device=x.device)
         t = tau[:, None, None, None]
@@ -103,7 +138,13 @@ class WaveletFlow(nn.Module):
 
     @torch.no_grad()
     def sample(
-        self, x: Tensor, date: Tensor, steps: int = 50, order: int = 3, path: list | None = None
+        self,
+        x: Tensor,
+        date: Tensor,
+        steps: int = 50,
+        order: int = 3,
+        path: list | None = None,
+        estimates: list | None = None,
     ) -> Tensor:
         r"""Sample the next states with an Adams-Bashforth solver of the flow, from noise at every scale (Eq. 13).
 
@@ -116,6 +157,8 @@ class WaveletFlow(nn.Module):
             steps : Number of steps N, uniform in flow time.
             order : Order of the Adams-Bashforth solver, 1, 2 or 3.
             path  : List receiving the states of the flow at every step, from the noise to the sample, if given.
+            estimates : List receiving, at every step, the next state predicted by following the current
+                        velocity to the end of the flow (w + (1 - tau) u), the sample last, if given.
 
         Returns:
             x_next : Next states (B, C, Y, X).
@@ -130,21 +173,27 @@ class WaveletFlow(nn.Module):
         w = [torch.randn_like(c) for c in current]
         history = []
         if path is not None:
-            path.append(self.states(w))
+            path.append(self.next_state(x, self.states(w)))
         for n in range(steps):
             tau = torch.full((len(x),), n / steps, device=x.device)
             history = [[v.float() for v in self.network(current, w, tau, date)]] + history[
                 : order - 1
             ]
+            if estimates is not None:
+                ends = [c + (1 - n / steps) * v for c, v in zip(w, history[0], strict=True)]
+                estimates.append(self.next_state(x, self.states(ends)))
             weights = COEFFICIENTS_AB[len(history)]
             w = [
                 c + sum(a * h[k] for a, h in zip(weights, history, strict=True)) / steps
                 for k, c in enumerate(w)
             ]
             if path is not None:
-                path.append(self.states(w))
+                path.append(self.next_state(x, self.states(w)))
 
-        return self.states(w)
+        if estimates is not None:
+            estimates.append(self.next_state(x, self.states(w)))
+
+        return self.next_state(x, self.states(w))
 
     @torch.no_grad()
     def rollout(

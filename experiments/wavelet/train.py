@@ -24,7 +24,14 @@ from poseidon.tools import (
     schedule_training,
 )
 from poseidon.training import get_run_id, submit_resume
-from poseidon.wavelets.data import CHANNELS, PairSampler, fixed_days, fixed_pairs, load_period
+from poseidon.wavelets.data import (
+    CHANNELS,
+    PairSampler,
+    fixed_days,
+    fixed_pairs,
+    increment_scale,
+    load_period,
+)
 from poseidon.wavelets.flow import WaveletFlow
 from poseidon.wavelets.network import WaveletUNet
 from poseidon.wavelets.transform import WaveletTransform
@@ -33,12 +40,13 @@ from poseidon.wavelets.transform import WaveletTransform
 SURFACE = [0, 32, 64, 96]
 
 
-def create_emulator(config_wavelet: dict, config_model: dict) -> WaveletFlow:
+def create_emulator(config_wavelet: dict, config_model: dict, config_data: dict) -> WaveletFlow:
     r"""Create the emulator of a configuration.
 
     Arguments:
         config_wavelet : Mother wavelet and number of scales.
         config_model   : Width of the modulation and channels and blocks of each level of the U-Net.
+        config_data    : Target of the flow, 'state' or 'increment'.
 
     Returns:
         emulator : Wavelet flow, its network and its transform.
@@ -51,9 +59,13 @@ def create_emulator(config_wavelet: dict, config_model: dict) -> WaveletFlow:
         mod_features=config_model["mod_features"],
         hid_channels=tuple(config_model["hid_channels"]),
         hid_blocks=tuple(config_model["hid_blocks"]),
+        upsampling=config_model.get("upsampling", "nearest"),
+        stem_norm=config_model.get("stem_norm", False),
     )
 
-    return WaveletFlow(network, transform)
+    increment = config_data.get("target", "state") == "increment"
+
+    return WaveletFlow(network, transform, CHANNELS if increment else None)
 
 
 def warmup_cosine_restarts(
@@ -129,7 +141,7 @@ def save_flow(
     """
 
     i = len(days[0]) // 2
-    flow = []
+    flow, estimates = [], []
     emulator.eval()
     with (
         torch.autocast("cuda", dtype=torch.bfloat16),
@@ -142,14 +154,17 @@ def save_flow(
             train["sampling_steps"],
             train["sampling_order"],
             path=flow,
+            estimates=estimates,
         )
     emulator.train()
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "flow": torch.cat(flow)[:, SURFACE].cpu(),
+            "estimates": torch.cat(estimates)[:, SURFACE].cpu(),
             "truth": days[1][i, SURFACE].cpu(),
             "date": date,
+            "standardization": train["standardization"],
         },
         path,
     )
@@ -167,12 +182,34 @@ def training(config: dict) -> None:
     torch.manual_seed(train["seed"])
 
     # The periods are small enough to stay on the GPU
-    sampler_train = PairSampler(*load_period(*data["dates_training"], device=device))
-    sampler_valid = PairSampler(*load_period(*data["dates_validation"], device=device))
+    standardization = data.get("standardization", "global")
+    train["standardization"] = standardization
+    sampler_train = PairSampler(*load_period(*data["dates_training"], device, standardization))
+    sampler_valid = PairSampler(*load_period(*data["dates_validation"], device, standardization))
 
-    emulator = create_emulator(config["Wavelet"], config["Model"]).to(device)
+    emulator = create_emulator(config["Wavelet"], config["Model"], data).to(device)
+    if emulator.increment:
+        emulator.scale.copy_(increment_scale(sampler_train))
+    # Starting from the weights of another run saves time, the scale of the increments being kept
+    if train.get("init_weights"):
+        weights = torch.load(
+            PATH_MODELS / train["init_weights"] / "model.pth",
+            map_location=device,
+            weights_only=True,
+        )
+        weights.pop("scale", None)
+        missing, unexpected = emulator.load_state_dict(weights, strict=False)
+        print(
+            f"Weights of {train['init_weights']}, missing {missing}, unexpected {unexpected}",
+            flush=True,
+        )
     parameters = sum(p.numel() for p in emulator.parameters()) / 1e6
     name = f"WFM_{config['Wavelet']['wavelet']}_J{config['Wavelet']['scales']}_hc{config['Model']['hid_channels'][0]}"
+    name += f"_{data.get('target', 'state')}_{standardization}"
+    if config["Model"].get("upsampling", "nearest") != "nearest" or config["Model"].get(
+        "stem_norm", False
+    ):
+        name += f"_{config['Model'].get('upsampling', 'nearest')}_stemnorm{int(config['Model'].get('stem_norm', False))}"
     # The jobs of a same training share their run name, the next one being submitted if this one is stopped
     run_name = generate_run_name(name, run_id=get_run_id())
     folder = PATH_MODELS / run_name

@@ -16,7 +16,7 @@ from torch import Tensor
 
 from poseidon.config import PATH_MODELS
 from poseidon.data import Z
-from poseidon.data.dataset import untransform
+from poseidon.data.dataset import PoseidonDataset, untransform
 from poseidon.data.weights import get_coordinates, get_weights_date, get_weights_stats
 from poseidon.diagnostics import CMAPS, NAMES, UNITS
 from poseidon.diagnostics.figures import _map
@@ -39,22 +39,32 @@ FFMPEG = "/gpfs/home/acad/ulg-mast/vmangele/micromamba/envs/node/bin/ffmpeg"
 # fmt: on
 
 
-def physical(x: Tensor) -> Tensor:
+def physical(x: Tensor, dates: list[str], standardization: str = "global") -> Tensor:
     r"""Bring standardized ocean states back to physical units.
 
     Arguments:
-        x : Standardized states (..., C, Y, X), C = CHANNELS.
+        x               : Standardized states (T, C, Y, X), C = CHANNELS.
+        dates           : Date of each state, for the daily standardization.
+        standardization : 'global' or 'daily', as the training.
 
     Returns:
         x : States in physical units, same shape.
     """
 
-    mean, std = get_weights_stats()
-    return untransform(x * std[:CHANNELS].to(x) + mean[:CHANNELS].to(x))
+    if standardization == "daily":
+        mean, std = PoseidonDataset("training", standardization="daily").statistics(dates)
+    else:
+        mean, std = get_weights_stats()
+    return untransform(x * std[..., :CHANNELS, :, :].to(x) + mean[..., :CHANNELS, :, :].to(x))
 
 
 def rollout(
-    emulator: torch.nn.Module, start: str, days: int, steps: int, order: int
+    emulator: torch.nn.Module,
+    start: str,
+    days: int,
+    steps: int,
+    order: int,
+    standardization: str = "global",
 ) -> tuple[Tensor, Tensor, list[str]]:
     r"""Emulate a trajectory from the simulated state of a day, and load the simulated trajectory.
 
@@ -64,6 +74,7 @@ def rollout(
         days     : Number of emulated days.
         steps    : Number of solver steps per day.
         order    : Order of the Adams-Bashforth solver.
+        standardization : 'global' or 'daily', as the training.
 
     Returns:
         truth     : Simulated states in physical units (days + 1, C, Y, X).
@@ -72,7 +83,7 @@ def rollout(
     """
 
     end = str(np.datetime64(start) + np.timedelta64(days, "D"))
-    states, dates = load_period(start, end, device="cuda")
+    states, dates = load_period(start, end, "cuda", standardization)
 
     # Security
     assert len(dates) == days + 1, f"ERROR - A day of NEMO is missing between {start} and {end}."
@@ -81,7 +92,11 @@ def rollout(
     with torch.autocast("cuda", dtype=torch.bfloat16):
         generated = emulator.rollout(states[:1], date, sea_mask("cuda"), steps, order)[0]
 
-    return physical(states).cpu(), physical(generated).cpu(), dates
+    return (
+        physical(states, dates, standardization).cpu(),
+        physical(generated, dates, standardization).cpu(),
+        dates,
+    )
 
 
 def video(truth: Tensor, generated: Tensor, dates: list[str], path: Path) -> None:
@@ -219,7 +234,9 @@ def main() -> None:
 
     config = OmegaConf.to_container(load_config(PATH_MODELS / args.run))
     emulator = load_weights(
-        create_emulator(config["Wavelet"], config["Model"]), PATH_MODELS / args.run, device="cuda"
+        create_emulator(config["Wavelet"], config["Model"], config["Data"]),
+        PATH_MODELS / args.run,
+        device="cuda",
     ).eval()
     training = config["Training"]
 
@@ -231,7 +248,12 @@ def main() -> None:
             first = str(month.astype("datetime64[D]"))
             torch.manual_seed(0)
             truth, generated, dates = rollout(
-                emulator, first, args.days, training["sampling_steps"], training["sampling_order"]
+                emulator,
+                first,
+                args.days,
+                training["sampling_steps"],
+                training["sampling_order"],
+                config["Data"].get("standardization", "global"),
             )
             video(truth, generated, dates, args.output / f"rollout-{first}")
             print(f"{first}: done", flush=True)

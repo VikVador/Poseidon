@@ -108,3 +108,17 @@ def test_sample_order_edge() -> None:
         errors[order] = (sample - exact).abs().max().item()
 
     assert errors[3] < errors[1] / 10
+
+
+def test_increment_typical() -> None:
+    r"""Determines if the normalized increment and the next state are inverse of each other."""
+
+    transform = WaveletTransform((32, 64), "haar", scales=3)
+    network = WaveletUNet(
+        8, 3, mod_features=32, hid_channels=(16, 16, 32, 32), hid_blocks=(1, 1, 1, 1)
+    )
+    flow = WaveletFlow(network, transform, channels=8)
+    flow.scale.copy_(torch.rand(8, 1, 1) + 0.5)
+    x, x_next = torch.randn(2, 8, 32, 64), torch.randn(2, 8, 32, 64)
+
+    assert torch.allclose(flow.next_state(x, flow.target(x, x_next)), x_next, atol=1e-6)

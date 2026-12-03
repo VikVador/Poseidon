@@ -14,21 +14,25 @@ CHANNELS = len(DATASET_VARIABLES_OCEAN) * Z
 
 
 def load_period(
-    date_start: str, date_end: str, device: torch.device | str = "cpu"
+    date_start: str,
+    date_end: str,
+    device: torch.device | str = "cpu",
+    standardization: str = "global",
 ) -> tuple[Tensor, list[str]]:
     r"""Load the standardized states of a period, the land set to zero.
 
     Arguments:
-        date_start : First date (format: 'YYYY-MM-DD').
-        date_end   : Last date (format: 'YYYY-MM-DD').
-        device     : Device of the states.
+        date_start      : First date (format: 'YYYY-MM-DD').
+        date_end        : Last date (format: 'YYYY-MM-DD').
+        device          : Device of the states.
+        standardization : 'global' (statistics of each channel) or 'daily' (anomalies to the day of the year).
 
     Returns:
         states : States (T, C, Y, X), C = 4 variables x 32 levels.
         dates  : Date strings of the states, the excluded days of NEMO missing.
     """
 
-    dataset = PoseidonDataset("training", date_start, date_end, standardization="global")
+    dataset = PoseidonDataset("training", date_start, date_end, standardization=standardization)
     states, dates = zip(*(dataset[i] for i in range(len(dataset))), strict=True)
 
     return torch.stack([x[:CHANNELS] for x in states]).to(device), list(dates)
@@ -126,6 +130,23 @@ def fixed_days(sampler: PairSampler, count: int) -> list[str]:
     i = sampler.pairs[torch.linspace(0, len(sampler) - 1, count).round().long()]
 
     return [sampler.days[k] for k in i.tolist()]
+
+
+def increment_scale(sampler: PairSampler) -> Tensor:
+    r"""Standard deviation of the daily increment of each channel over the sea, on the pairs of a period.
+
+    Arguments:
+        sampler : Pairs of the period.
+
+    Returns:
+        scale : Standard deviation (C, 1, 1), at least 1e-3 to keep the normalized increments finite.
+    """
+
+    sea = sea_mask(sampler.states.device) > 0
+    increments = sampler.states[sampler.pairs + 1] - sampler.states[sampler.pairs]
+    scale = torch.stack([increments[:, c][:, sea[c]].std() for c in range(CHANNELS)])
+
+    return scale.clamp(min=1e-3)[:, None, None]
 
 
 def sea_mask(device: torch.device | str = "cpu") -> Tensor:

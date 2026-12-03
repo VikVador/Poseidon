@@ -47,6 +47,8 @@ class WaveletUNet(UNet):
         mod_features : Features of the modulation vector, sum of the embeddings of the flow time and the date.
         hid_channels : Channels of each level of the U-Net.
         hid_blocks   : Residual blocks of each level of the U-Net.
+        upsampling   : Interpolation of the ascent, 'nearest' (azula) or 'bilinear' (as the paper).
+        stem_norm    : Whether to normalize the stems of the coarser scales before adding them to the features.
     """
 
     def __init__(
@@ -56,6 +58,8 @@ class WaveletUNet(UNet):
         mod_features: int = 256,
         hid_channels: tuple[int, ...] = (512, 512, 512, 768),
         hid_blocks: tuple[int, ...] = (2, 2, 2, 2),
+        upsampling: str = "nearest",
+        stem_norm: bool = False,
     ) -> None:
         # Security
         assert scales <= len(hid_channels), (
@@ -71,6 +75,12 @@ class WaveletUNet(UNet):
         )
 
         self.scales = scales
+        # A nearest upsampling copies each coarse cell into 2 x 2 blocks, of 8 to 16 pixels at the coarse scales
+        for module in self.modules():
+            if isinstance(module, nn.Upsample):
+                module.mode = upsampling
+        # The coarse coefficients are up to 2^j times larger than the fields, their stems are normalized if asked
+        self.stem_norm = RMSNorm(dim=-3) if stem_norm else nn.Identity()
         coefficients = 4 * channels
         # The stems replace the input projection of the azula U-Net, the heads its output projection
         del self.in_proj, self.out_proj, self.out_norm, self.out_ada_zero
@@ -120,7 +130,7 @@ class WaveletUNet(UNet):
                 x = block(x, mod) if isinstance(block, UNetBlock) else block(x)
                 # The coefficients of the scale enter right after the downsampling to its resolution
                 if level > 0 and level < self.scales and isinstance(block, nn.Conv2d):
-                    x = x + stems[level]
+                    x = x + self.stem_norm(stems[level])
             memory.append(x)
         memory[-1] = None
 

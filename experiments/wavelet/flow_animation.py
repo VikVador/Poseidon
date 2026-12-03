@@ -15,6 +15,7 @@ from pathlib import Path
 from torch import Tensor
 
 from poseidon.data import VARIABLES_LOG10
+from poseidon.data.dataset import PoseidonDataset
 from poseidon.data.weights import get_coordinates, get_weights_stats
 from poseidon.diagnostics import CMAPS, NAMES, UNITS
 from poseidon.diagnostics.figures import _map
@@ -34,17 +35,22 @@ FFMPEG = "/gpfs/home/acad/ulg-mast/vmangele/micromamba/envs/node/bin/ffmpeg"
 # fmt: on
 
 
-def surface_physical(x: Tensor) -> Tensor:
+def surface_physical(x: Tensor, date: str, standardization: str = "global") -> Tensor:
     r"""Bring the standardized surface of the four variables back to physical units.
 
     Arguments:
-        x : Standardized surface (..., 4, Y, X), in the order of SURFACE.
+        x               : Standardized surface (..., 4, Y, X), in the order of SURFACE.
+        date            : Date of the surface, for the daily standardization.
+        standardization : 'global' or 'daily', as the training.
 
     Returns:
         x : Surface in physical units, same shape.
     """
 
-    mean, std = get_weights_stats()
+    if standardization == "daily":
+        mean, std = PoseidonDataset("training", standardization="daily").statistics(date)
+    else:
+        mean, std = get_weights_stats()
     channels = list(SURFACE.values())
     x = x * std[channels] + mean[channels]
     for k, var in enumerate(SURFACE):
@@ -54,19 +60,34 @@ def surface_physical(x: Tensor) -> Tensor:
     return x
 
 
-def render(flow: Tensor, truth: Tensor, title: str, output: Path, fps: int = 10) -> None:
+def render(
+    flow: Tensor,
+    truth: Tensor,
+    date: str,
+    standardization: str,
+    title: str,
+    output: Path,
+    fps: int = 10,
+    estimates: Tensor | None = None,
+) -> None:
     r"""Draw the simulation and the flow at every step, then encode the frames as a video.
 
     Arguments:
         flow   : Standardized surface of the flow at each step, from the noise to the sample (T, 4, Y, X).
         truth  : Standardized surface of the simulated next day (4, Y, X).
+        date   : Date of the next day.
+        standardization : 'global' or 'daily', as the training.
         title  : Title of the frames, before the flow time.
         output : Path of the video, without suffix.
         fps    : Steps of the flow per second.
+        estimates : Next state predicted at each step by following the current velocity to the end (T, 4, Y, X).
     """
 
     mask = sea_mask()[list(SURFACE.values())] > 0
-    truth, flow = surface_physical(truth), surface_physical(flow)
+    truth = surface_physical(truth, date, standardization)
+    flow = surface_physical(flow, date, standardization)
+    if estimates is not None:
+        estimates = surface_physical(estimates, date, standardization)
     latitude, longitude, _ = get_coordinates()
 
     # The limits are those of the simulated next day (2 and 98 % quantiles), chlorophyll on a log scale
@@ -78,13 +99,18 @@ def render(flow: Tensor, truth: Tensor, title: str, output: Path, fps: int = 10)
     frames = output.parent / f"frames-{output.name}"
     frames.mkdir(parents=True, exist_ok=True)
     steps = len(flow) - 1
+    labels = ["Simulation", "Flow", "Predicted end"][: 2 if estimates is None else 3]
     for n, field in enumerate(flow):
+        fields = [truth, field] + ([] if estimates is None else [estimates[n]])
         fig, axes = plt.subplots(
-            2, 4, figsize=(13, 4.6), subplot_kw={"projection": ccrs.PlateCarree()}
+            len(fields),
+            4,
+            figsize=(13, 2.15 * len(fields) + 0.3),
+            subplot_kw={"projection": ccrs.PlateCarree()},
         )
         for k, var in enumerate(SURFACE):
             sea = mask[k].numpy()
-            for row, value in enumerate([truth[k], field[k]]):
+            for row, value in enumerate([f[k] for f in fields]):
                 ax = axes[row, k]
                 image = ax.pcolormesh(
                     longitude,
@@ -95,7 +121,7 @@ def render(flow: Tensor, truth: Tensor, title: str, output: Path, fps: int = 10)
                     shading="auto",
                     rasterized=True,
                 )
-                _map(ax, latitudes=k == 0, longitudes=row == 1)
+                _map(ax, latitudes=k == 0, longitudes=row == len(fields) - 1)
                 if row == 0:
                     ax.set_title(NAMES[var], fontsize=11, pad=6)
             colorbar = fig.colorbar(
@@ -107,7 +133,7 @@ def render(flow: Tensor, truth: Tensor, title: str, output: Path, fps: int = 10)
                 extend="both",
             )
             colorbar.set_label(f"{NAMES[var]} [{UNITS[var]}]", labelpad=4)
-        for row, label in enumerate(["Simulation", "Flow"]):
+        for row, label in enumerate(labels):
             axes[row, 0].text(
                 -0.28,
                 0.5,
@@ -146,7 +172,16 @@ def main() -> None:
     update = int(args.flow.stem.split("-")[-1])
     day = np.datetime64(saved["date"]) + np.timedelta64(1, "D")
     title = f"Surface of {day} generated from {saved['date']} after {update} updates"
-    render(saved["flow"].float(), saved["truth"].float(), title, args.output)
+    standardization = saved.get("standardization", "global")
+    render(
+        saved["flow"].float(),
+        saved["truth"].float(),
+        str(day),
+        standardization,
+        title,
+        args.output,
+        estimates=saved["estimates"].float() if "estimates" in saved else None,
+    )
 
 
 if __name__ == "__main__":
