@@ -197,10 +197,16 @@ def training(config: dict) -> None:
             map_location=device,
             weights_only=True,
         )
-        weights.pop("scale", None)
-        missing, unexpected = emulator.load_state_dict(weights, strict=False)
+        # Only the weights of the same shape are kept, e.g. the shared levels of a U-Net with more scales
+        own = emulator.state_dict()
+        weights = {
+            k: v
+            for k, v in weights.items()
+            if k != "scale" and k in own and v.shape == own[k].shape
+        }
+        emulator.load_state_dict(weights, strict=False)
         print(
-            f"Weights of {train['init_weights']}, missing {missing}, unexpected {unexpected}",
+            f"Weights of {train['init_weights']}: {len(weights)} of {len(own)} tensors loaded",
             flush=True,
         )
     parameters = sum(p.numel() for p in emulator.parameters()) / 1e6

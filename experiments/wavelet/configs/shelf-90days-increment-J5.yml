@@ -1,0 +1,50 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["poseidon-wavelet-flow"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"       : ["sail"]
+    "partition"     : ["debug-gpu"]
+    "time"          : ["02:00:00"]
+    "nodes"         : [1]
+    "cpus-per-node" : [8]
+    "gpus-per-node" : [1]
+    "ram-per-node"  : ["60GB"]
+    "restarts"      : [0]
+
+Data:
+    "dates_training"   : [["2010-06-01", "2010-08-29"]]
+    "dates_validation" : [["2011-06-01", "2011-08-29"]]
+    "standardization"  : ["daily"]
+    "target"           : ["increment"]
+
+Wavelet:
+    "wavelet" : ["db2"]
+    "scales"  : [5]
+
+Model:
+    "mod_features" : [256]
+    "hid_channels" : [[512, 512, 512, 768, 768, 768]]
+    "hid_blocks"   : [[2, 2, 2, 2, 2, 2]]
+
+Training:
+    "seed"               : [0]
+    "init_weights"       : ["WFM_db2_J3_hc512_increment_daily__FAA8/last"]
+    "optimizer"          : ["soap"]
+    "learning_rate"      : [0.0002]
+    "learning_rate_end"  : [0.000001]
+    "restart_period"     : [1500]
+    "weight_decay"       : [0.0]
+    "warmup_steps"       : [256]
+    "steps_max"          : [200000]
+    "batch_size"         : [16]
+    "grad_clip"          : [1.0]
+    "steps_logging"      : [25]
+    "steps_validation"   : [250]
+    "days_validation"    : [10]
+    "stopping_window"    : [null]
+    "stopping_threshold" : [0.02]
+    "sampling_steps"     : [64]
+    "sampling_order"     : [3]
+    "minutes_animation"  : [30]
