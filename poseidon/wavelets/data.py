@@ -1,0 +1,99 @@
+r"""Consecutive daily states of the shelf for the emulator, the ocean variables only, held in memory."""
+
+import numpy as np
+import torch
+
+from torch import Tensor
+
+from poseidon.data import DATASET_VARIABLES_OCEAN, Z
+from poseidon.data.dataset import PoseidonDataset
+from poseidon.data.weights import get_weights_date, get_weights_mask
+
+# The ocean variables come first in a state, the sea surface height (the last channel) is left out
+CHANNELS = len(DATASET_VARIABLES_OCEAN) * Z
+
+
+def load_period(
+    date_start: str, date_end: str, device: torch.device | str = "cpu"
+) -> tuple[Tensor, list[str]]:
+    r"""Load the standardized states of a period, the land set to zero.
+
+    Arguments:
+        date_start : First date (format: 'YYYY-MM-DD').
+        date_end   : Last date (format: 'YYYY-MM-DD').
+        device     : Device of the states.
+
+    Returns:
+        states : States (T, C, Y, X), C = 4 variables x 32 levels.
+        dates  : Date strings of the states, the excluded days of NEMO missing.
+    """
+
+    dataset = PoseidonDataset("training", date_start, date_end, standardization="global")
+    states, dates = zip(*(dataset[i] for i in range(len(dataset))), strict=True)
+
+    return torch.stack([x[:CHANNELS] for x in states]).to(device), list(dates)
+
+
+def consecutive_pairs(dates: list[str]) -> list[int]:
+    r"""Indices of the days whose next day is also in the period.
+
+    Arguments:
+        dates : Sorted date strings.
+
+    Returns:
+        indices : Indices i such that dates[i + 1] is the day after dates[i].
+    """
+
+    days = np.array(dates, dtype="datetime64[D]")
+
+    return [i for i in range(len(days) - 1) if days[i + 1] - days[i] == np.timedelta64(1, "D")]
+
+
+class PairSampler:
+    r"""Creates random batches of (state, next state, date) from the states of a period held on the GPU.
+
+    Arguments:
+        states : States of the period (T, C, Y, X).
+        dates  : Date strings of the states.
+    """
+
+    def __init__(self, states: Tensor, dates: list[str]) -> None:
+        self.states = states
+        self.pairs = torch.tensor(consecutive_pairs(dates), device=states.device)
+        self.dates = get_weights_date(dates, device=states.device)
+
+        # Security
+        assert len(self.pairs) > 0, "ERROR - No pair of consecutive days in the period."
+
+    def __len__(self) -> int:
+        r"""Return the number of pairs."""
+        return len(self.pairs)
+
+    def batch(
+        self, size: int, generator: torch.Generator | None = None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        r"""Draw a batch of pairs.
+
+        Arguments:
+            size      : Batch size.
+            generator : Random generator, fixed to get the same batches at every validation.
+
+        Returns:
+            x      : Current states (B, C, Y, X).
+            x_next : Next states (B, C, Y, X).
+            date   : Sin/cos of the progress of the year of the current states (B, 2).
+        """
+
+        i = self.pairs[
+            torch.randint(len(self.pairs), (size,), generator=generator, device="cpu").to(
+                self.pairs.device
+            )
+        ]
+
+        return self.states[i], self.states[i + 1], self.dates[i]
+
+
+def sea_mask(device: torch.device | str = "cpu") -> Tensor:
+    r"""Sea mask of the ocean channels (C, Y, X)."""
+
+    return get_weights_mask(device=device)[:CHANNELS]
