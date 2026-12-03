@@ -10,7 +10,6 @@ from omegaconf import OmegaConf
 from pathlib import Path
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
-from shaggy.schedulers import warmup_cosine_decay
 from shaggy.tools import save
 from shaggy.training import has_stagnated
 
@@ -52,6 +51,34 @@ def create_emulator(config_wavelet: dict, config_model: dict) -> WaveletFlow:
     return WaveletFlow(network, transform)
 
 
+def warmup_cosine_restarts(
+    optimizer: torch.optim.Optimizer, lr_peak: float, lr_end: float, warmup_steps: int, period: int
+) -> torch.optim.lr_scheduler.LambdaLR:
+    r"""Build a linear warmup followed by a periodic cosine, restarting from its peak every period.
+
+    Arguments:
+        optimizer    : Optimizer whose learning rate is scheduled, created with lr_peak.
+        lr_peak      : Learning rate at the end of the warmup and at each restart.
+        lr_end       : Learning rate at the end of each period.
+        warmup_steps : Number of steps of the linear warmup from lr_peak / 10.
+        period       : Number of steps of each cosine.
+
+    Returns:
+        scheduler : Learning rate scheduler.
+    """
+
+    # Security
+    assert period > 0, f"ERROR - period must be > 0, got {period}."
+
+    def factor(step: int) -> float:
+        if step < warmup_steps:
+            return 0.1 + 0.9 * step / warmup_steps
+        phase = ((step - warmup_steps) % period) / period
+        return (lr_end + (lr_peak - lr_end) * 0.5 * (1 + math.cos(math.pi * phase))) / lr_peak
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
 def training(config: dict) -> None:
     r"""Train one configuration on one GPU, until its validation loss stagnates.
 
@@ -87,13 +114,12 @@ def training(config: dict) -> None:
             weight_decay=train["weight_decay"],
             betas=(0.9, 0.999),
         )
-    scheduler = warmup_cosine_decay(
+    scheduler = warmup_cosine_restarts(
         optimizer,
-        train["learning_rate"] / 10,
         train["learning_rate"],
         train["learning_rate_end"],
         train["warmup_steps"],
-        train["steps_max"],
+        train["restart_period"],
     )
 
     run = wandb.init(

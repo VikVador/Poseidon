@@ -18,7 +18,7 @@ Data:
     "dates_validation" : [["2011-06-01", "2011-08-29"]]
 
 Wavelet:
-    "wavelet" : ["haar"]
+    "wavelet" : ["db2"]
     "scales"  : [3]
 
 Model:
@@ -31,6 +31,7 @@ Training:
     "optimizer"          : ["soap"]
     "learning_rate"      : [0.0002]
     "learning_rate_end"  : [0.000001]
+    "restart_period"     : [1500]
     "weight_decay"       : [0.0]
     "warmup_steps"       : [256]
     "steps_max"          : [6000]
