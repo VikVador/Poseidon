@@ -11,7 +11,7 @@ from pathlib import Path
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
 from shaggy.tools import save
-from shaggy.training import has_stagnated
+from shaggy.training import has_stagnated, load_state, save_state
 
 import poseidon
 
@@ -22,6 +22,7 @@ from poseidon.tools import (
     load_configuration,
     schedule_training,
 )
+from poseidon.training import get_run_id, submit_resume
 from poseidon.wavelets.data import CHANNELS, PairSampler, load_period
 from poseidon.wavelets.flow import WaveletFlow
 from poseidon.wavelets.network import WaveletUNet
@@ -97,8 +98,10 @@ def training(config: dict) -> None:
     emulator = create_emulator(config["Wavelet"], config["Model"]).to(device)
     parameters = sum(p.numel() for p in emulator.parameters()) / 1e6
     name = f"WFM_{config['Wavelet']['wavelet']}_J{config['Wavelet']['scales']}_hc{config['Model']['hid_channels'][0]}"
-    run_name = generate_run_name(name)
+    # The jobs of a same training share their run name, the next one being submitted if this one is stopped
+    run_name = generate_run_name(name, run_id=get_run_id())
     folder = PATH_MODELS / run_name
+    submit_resume(config["Cluster"]["restarts"])
 
     if train["optimizer"] == "soap":
         optimizer = SOAP(
@@ -125,6 +128,8 @@ def training(config: dict) -> None:
     run = wandb.init(
         **config["WandB"],
         name=run_name,
+        id=run_name,
+        resume="allow",
         config=get_wandb_hyperparameters(config) | {"parameters [M]": parameters},
     )
     print(
@@ -132,8 +137,17 @@ def training(config: dict) -> None:
         flush=True,
     )
 
-    history, best, start = [], math.inf, time.time()
-    for step in range(1, train["steps_max"] + 1):
+    history, best, first = [], math.inf, 1
+    if (folder / "state.pt").exists():
+        state = load_state(folder / "state.pt", device)
+        emulator.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        history, best, first = state["history"], state["best"], state["step"] + 1
+        print(f"Continuing from step {state['step']}", flush=True)
+
+    start = time.time()
+    for step in range(first, train["steps_max"] + 1):
         x, x_next, date = sampler_train.batch(train["batch_size"])
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = emulator.loss(x, x_next, date)
@@ -146,7 +160,7 @@ def training(config: dict) -> None:
                 {
                     "Training/Loss": loss.item(),
                     "Training/Learning rate": scheduler.get_last_lr()[0],
-                    "Training/Seconds per step": (time.time() - start) / step,
+                    "Training/Seconds per step": (time.time() - start) / (step - first + 1),
                 },
                 step=step,
             )
@@ -169,13 +183,22 @@ def training(config: dict) -> None:
             history.append(sum(losses) / len(losses))
             run.log({"Validation/Loss": history[-1]}, step=step)
             print(
-                f"step {step:6d} | training {loss.item():.4f} | validation {history[-1]:.4f} | {(time.time() - start) / step:.2f} s per step | {torch.cuda.max_memory_allocated() / 2**30:.1f} GB",
+                f"step {step:6d} | training {loss.item():.4f} | validation {history[-1]:.4f} | {(time.time() - start) / (step - first + 1):.2f} s per step | {torch.cuda.max_memory_allocated() / 2**30:.1f} GB",
                 flush=True,
             )
 
             if history[-1] < best:
                 best = history[-1]
                 save(emulator, OmegaConf.create(config), folder / "best-validation")
+            state = {
+                "model": emulator.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "history": history,
+                "best": best,
+                "step": step,
+            }
+            save_state(folder / "state.pt", state)
             if has_stagnated(history, train["stopping_window"], train["stopping_threshold"]):
                 print(f"Validation stagnated at step {step}", flush=True)
                 break
