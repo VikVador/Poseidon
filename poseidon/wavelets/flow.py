@@ -94,7 +94,9 @@ class WaveletFlow(nn.Module):
         return torch.stack(losses).mean()
 
     @torch.no_grad()
-    def sample(self, x: Tensor, date: Tensor, steps: int = 50, order: int = 3) -> Tensor:
+    def sample(
+        self, x: Tensor, date: Tensor, steps: int = 50, order: int = 3, path: list | None = None
+    ) -> Tensor:
         r"""Sample the next states with an Adams-Bashforth solver of the flow, from noise at every scale (Eq. 13).
 
         The order 1 is the Euler solver of the paper. The order 3 (as zABSampler in azula) costs the same number of
@@ -105,6 +107,7 @@ class WaveletFlow(nn.Module):
             date  : Sin/cos of the progress of the year of the current states (B, 2).
             steps : Number of steps N, uniform in flow time.
             order : Order of the Adams-Bashforth solver, 1, 2 or 3.
+            path  : List receiving the states of the flow at every step, from the noise to the sample, if given.
 
         Returns:
             x_next : Next states (B, C, Y, X).
@@ -118,6 +121,8 @@ class WaveletFlow(nn.Module):
         current = self.coefficients(x)
         w = [torch.randn_like(c) for c in current]
         history = []
+        if path is not None:
+            path.append(self.states(w))
         for n in range(steps):
             tau = torch.full((len(x),), n / steps, device=x.device)
             history = [[v.float() for v in self.network(current, w, tau, date)]] + history[
@@ -128,6 +133,8 @@ class WaveletFlow(nn.Module):
                 c + sum(a * h[k] for a, h in zip(weights, history, strict=True)) / steps
                 for k, c in enumerate(w)
             ]
+            if path is not None:
+                path.append(self.states(w))
 
         return self.states(w)
 

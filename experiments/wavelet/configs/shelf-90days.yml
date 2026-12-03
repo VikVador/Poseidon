@@ -40,7 +40,7 @@ Training:
     "steps_logging"      : [25]
     "steps_validation"   : [250]
     "batches_validation" : [4]
-    "stopping_window"    : [5]
+    "stopping_window"    : [null]
     "stopping_threshold" : [0.02]
     "sampling_steps"     : [50]
     "sampling_order"     : [3]

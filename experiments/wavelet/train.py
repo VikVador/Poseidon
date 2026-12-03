@@ -199,7 +199,11 @@ def training(config: dict) -> None:
                 "step": step,
             }
             save_state(folder / "state.pt", state)
-            if has_stagnated(history, train["stopping_window"], train["stopping_threshold"]):
+            # With so few days the validation measures the generalization, not the learning: its stop is optional
+            stop = train["stopping_window"] is not None
+            if stop and has_stagnated(
+                history, train["stopping_window"], train["stopping_threshold"]
+            ):
                 print(f"Validation stagnated at step {step}", flush=True)
                 break
 
