@@ -59,6 +59,7 @@ class PairSampler:
 
     def __init__(self, states: Tensor, dates: list[str]) -> None:
         self.states = states
+        self.days = dates
         self.pairs = torch.tensor(consecutive_pairs(dates), device=states.device)
         self.dates = get_weights_date(dates, device=states.device)
 
@@ -91,6 +92,40 @@ class PairSampler:
         ]
 
         return self.states[i], self.states[i + 1], self.dates[i]
+
+
+def fixed_pairs(sampler: PairSampler, count: int) -> tuple[Tensor, Tensor, Tensor]:
+    r"""Pairs spread evenly over a period, always the same, to follow the losses on the same days.
+
+    Arguments:
+        sampler : Pairs of the period.
+        count   : Number of pairs.
+
+    Returns:
+        x      : Current states (count, C, Y, X).
+        x_next : Next states (count, C, Y, X).
+        date   : Sin/cos of the progress of the year of the current states (count, 2).
+    """
+
+    i = sampler.pairs[torch.linspace(0, len(sampler) - 1, count).round().long()]
+
+    return sampler.states[i], sampler.states[i + 1], sampler.dates[i]
+
+
+def fixed_days(sampler: PairSampler, count: int) -> list[str]:
+    r"""Dates of the current states of the pairs of fixed_pairs.
+
+    Arguments:
+        sampler : Pairs of the period.
+        count   : Number of pairs.
+
+    Returns:
+        dates : Date strings.
+    """
+
+    i = sampler.pairs[torch.linspace(0, len(sampler) - 1, count).round().long()]
+
+    return [sampler.days[k] for k in i.tolist()]
 
 
 def sea_mask(device: torch.device | str = "cpu") -> Tensor:

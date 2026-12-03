@@ -60,17 +60,25 @@ class WaveletFlow(nn.Module):
         with torch.autocast(w[0].device.type, enabled=False):
             return self.transform.inverse([c.float().unflatten(1, (-1, 4)) for c in w])
 
-    def loss(self, x: Tensor, x_next: Tensor, date: Tensor, tau: Tensor | None = None) -> Tensor:
+    def loss(
+        self,
+        x: Tensor,
+        x_next: Tensor,
+        date: Tensor,
+        tau: Tensor | None = None,
+        per_scale: bool = False,
+    ) -> Tensor:
         r"""Compute the flow matching loss, each sub-band of each scale normalized by the variance of its velocity.
 
         Arguments:
             x      : Current states (B, C, Y, X).
             x_next : Next states (B, C, Y, X).
             date   : Sin/cos of the progress of the year of the current states (B, 2).
-            tau    : Flow times (B,), uniform in [0, 1] if None.
+            tau       : Flow times (B,), uniform in [0, 1] if None.
+            per_scale : Whether to return the loss of each scale instead of their mean.
 
         Returns:
-            loss : Mean over the scales, the sub-bands, the channels and the batch (Eq. 11 and 12).
+            loss : Mean over the scales, the sub-bands, the channels and the batch (Eq. 11 and 12), or (J,).
         """
 
         current, target = self.coefficients(x), self.coefficients(x_next)
@@ -91,7 +99,7 @@ class WaveletFlow(nn.Module):
             variance = u.var((-2, -1)).detach().clamp(min=1e-4)
             losses.append((error / variance).mean())
 
-        return torch.stack(losses).mean()
+        return torch.stack(losses) if per_scale else torch.stack(losses).mean()
 
     @torch.no_grad()
     def sample(

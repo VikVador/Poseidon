@@ -12,6 +12,7 @@ from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
 from shaggy.tools import save
 from shaggy.training import has_stagnated, load_state, save_state
+from torch import Tensor
 
 import poseidon
 
@@ -23,10 +24,13 @@ from poseidon.tools import (
     schedule_training,
 )
 from poseidon.training import get_run_id, submit_resume
-from poseidon.wavelets.data import CHANNELS, PairSampler, load_period
+from poseidon.wavelets.data import CHANNELS, PairSampler, fixed_days, fixed_pairs, load_period
 from poseidon.wavelets.flow import WaveletFlow
 from poseidon.wavelets.network import WaveletUNet
 from poseidon.wavelets.transform import WaveletTransform
+
+# Surface channel of each variable: oxygen, chlorophyll, salinity and temperature
+SURFACE = [0, 32, 64, 96]
 
 
 def create_emulator(config_wavelet: dict, config_model: dict) -> WaveletFlow:
@@ -78,6 +82,77 @@ def warmup_cosine_restarts(
         return (lr_end + (lr_peak - lr_end) * 0.5 * (1 + math.cos(math.pi * phase))) / lr_peak
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+@torch.no_grad()
+def validate(emulator: WaveletFlow, days: tuple[Tensor, Tensor, Tensor]) -> Tensor:
+    r"""Loss of each scale on fixed pairs, with fixed flow times and noise, so that its values compare.
+
+    Arguments:
+        emulator : Wavelet flow.
+        days     : Current states, next states and dates of the pairs.
+
+    Returns:
+        loss : Loss of each scale (J,).
+    """
+
+    emulator.eval()
+    with (
+        torch.autocast("cuda", dtype=torch.bfloat16),
+        torch.random.fork_rng(devices=[days[0].device]),
+    ):
+        torch.manual_seed(0)
+        # Each pair is seen at 8 flow times spread over [0, 1]
+        tau = (torch.arange(8, device=days[0].device) + 0.5) / 8
+        losses = [emulator.loss(*days, tau=t.expand(len(days[0])), per_scale=True) for t in tau]
+    emulator.train()
+
+    return torch.stack(losses).mean(0)
+
+
+@torch.no_grad()
+def save_flow(
+    emulator: WaveletFlow,
+    days: tuple[Tensor, Tensor, Tensor],
+    date: str,
+    train: dict,
+    path: Path,
+) -> None:
+    r"""Save the flow of one prediction of a training day, at the surface, for an animation.
+
+    Arguments:
+        emulator : Wavelet flow.
+        days     : Current states, next states and dates of the fixed training pairs, the middle one being drawn.
+        date     : Date of the current state of the middle pair.
+        train    : Training configuration, with the steps and the order of the sampler.
+        path     : File of the flow.
+    """
+
+    i = len(days[0]) // 2
+    flow = []
+    emulator.eval()
+    with (
+        torch.autocast("cuda", dtype=torch.bfloat16),
+        torch.random.fork_rng(devices=[days[0].device]),
+    ):
+        torch.manual_seed(0)
+        emulator.sample(
+            days[0][i : i + 1],
+            days[2][i : i + 1],
+            train["sampling_steps"],
+            train["sampling_order"],
+            path=flow,
+        )
+    emulator.train()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "flow": torch.cat(flow)[:, SURFACE].cpu(),
+            "truth": days[1][i, SURFACE].cpu(),
+            "date": date,
+        },
+        path,
+    )
 
 
 def training(config: dict) -> None:
@@ -146,7 +221,15 @@ def training(config: dict) -> None:
         history, best, first = state["history"], state["best"], state["step"] + 1
         print(f"Continuing from step {state['step']}", flush=True)
 
-    start = time.time()
+    # Fixed days of the training and of the next year, to follow the losses on the same days
+    days_train = fixed_pairs(sampler_train, train["days_validation"])
+    days_valid = fixed_pairs(sampler_valid, train["days_validation"])
+    day_animation = fixed_days(sampler_train, train["days_validation"])[
+        train["days_validation"] // 2
+    ]
+
+    # The first prediction is saved at the start of the job, then every minutes_animation
+    start, snapshot = time.time(), 0.0
     for step in range(first, train["steps_max"] + 1):
         x, x_next, date = sampler_train.batch(train["batch_size"])
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -166,30 +249,33 @@ def training(config: dict) -> None:
             )
 
         if step % train["steps_validation"] == 0:
-            # The same batches, flow times and noise at every validation, so that its values compare
-            generator = torch.Generator().manual_seed(0)
-            emulator.eval()
-            with (
-                torch.no_grad(),
-                torch.autocast("cuda", dtype=torch.bfloat16),
-                torch.random.fork_rng(devices=[device]),
-            ):
-                torch.manual_seed(0)
-                losses = [
-                    emulator.loss(*sampler_valid.batch(train["batch_size"], generator)).item()
-                    for _ in range(train["batches_validation"])
-                ]
-            emulator.train()
-            history.append(sum(losses) / len(losses))
-            run.log({"Validation/Loss": history[-1]}, step=step)
+            losses = {
+                "Validation (training days)": validate(emulator, days_train),
+                "Validation (next year)": validate(emulator, days_valid),
+            }
+            history.append(losses["Validation (next year)"].mean().item())
+            run.log(
+                {f"{name}/Loss": loss.mean().item() for name, loss in losses.items()}
+                | {
+                    f"{name}/Loss (scale {j + 1})": loss[j].item()
+                    for name, loss in losses.items()
+                    for j in range(len(loss))
+                },
+                step=step,
+            )
             print(
-                f"step {step:6d} | training {loss.item():.4f} | validation {history[-1]:.4f} | {(time.time() - start) / (step - first + 1):.2f} s per step | {torch.cuda.max_memory_allocated() / 2**30:.1f} GB",
+                f"step {step:6d} | training {loss.item():.4f}"
+                + "".join(
+                    f" | {name.lower()} {value.mean():.4f}" for name, value in losses.items()
+                )
+                + f" | {(time.time() - start) / (step - first + 1):.2f} s per step",
                 flush=True,
             )
 
             if history[-1] < best:
                 best = history[-1]
                 save(emulator, OmegaConf.create(config), folder / "best-validation")
+            save(emulator, OmegaConf.create(config), folder / "last")
             state = {
                 "model": emulator.state_dict(),
                 "optimizer": optimizer.state_dict(),
@@ -206,6 +292,17 @@ def training(config: dict) -> None:
             ):
                 print(f"Validation stagnated at step {step}", flush=True)
                 break
+
+        # A prediction of a training day, step by step, drawn on the login node into an animation
+        if time.time() - snapshot > 60 * train["minutes_animation"]:
+            snapshot = time.time()
+            save_flow(
+                emulator,
+                days_train,
+                day_animation,
+                train,
+                folder / "animations" / f"flow-{step:06d}.pt",
+            )
 
     save(emulator, OmegaConf.create(config), folder / "last")
     run.finish()
