@@ -54,15 +54,19 @@ def consecutive_pairs(dates: list[str]) -> list[int]:
 
 
 class PairSampler:
-    r"""Creates random batches of (state, next state, date) from the states of a period held on the GPU.
+    r"""Creates random batches of (state, next state, date) from the states of a period held in memory.
 
     Arguments:
-        states : States of the period (T, C, Y, X).
+        states : States of the period (T, C, Y, X), on the GPU, or on the CPU for long periods.
         dates  : Date strings of the states.
+        device : Device of the batches, that of the states by default.
     """
 
-    def __init__(self, states: Tensor, dates: list[str]) -> None:
+    def __init__(
+        self, states: Tensor, dates: list[str], device: torch.device | str | None = None
+    ) -> None:
         self.states = states
+        self.device = states.device if device is None else torch.device(device)
         self.days = dates
         self.pairs = torch.tensor(consecutive_pairs(dates), device=states.device)
         self.dates = get_weights_date(dates, device=states.device)
@@ -95,7 +99,11 @@ class PairSampler:
             )
         ]
 
-        return self.states[i], self.states[i + 1], self.dates[i]
+        return (
+            self.states[i].to(self.device),
+            self.states[i + 1].to(self.device),
+            self.dates[i].to(self.device),
+        )
 
 
 def fixed_pairs(sampler: PairSampler, count: int) -> tuple[Tensor, Tensor, Tensor]:
@@ -113,7 +121,11 @@ def fixed_pairs(sampler: PairSampler, count: int) -> tuple[Tensor, Tensor, Tenso
 
     i = sampler.pairs[torch.linspace(0, len(sampler) - 1, count).round().long()]
 
-    return sampler.states[i], sampler.states[i + 1], sampler.dates[i]
+    return (
+        sampler.states[i].to(sampler.device),
+        sampler.states[i + 1].to(sampler.device),
+        sampler.dates[i].to(sampler.device),
+    )
 
 
 def fixed_days(sampler: PairSampler, count: int) -> list[str]:
@@ -143,8 +155,13 @@ def increment_scale(sampler: PairSampler) -> Tensor:
     """
 
     sea = sea_mask(sampler.states.device) > 0
-    increments = sampler.states[sampler.pairs + 1] - sampler.states[sampler.pairs]
-    scale = torch.stack([increments[:, c][:, sea[c]].std() for c in range(CHANNELS)])
+    states, pairs = sampler.states, sampler.pairs
+
+    # One channel at a time, the increments of a long period being too large to hold at once
+    scale = torch.stack([
+        (states[pairs + 1, c] - states[pairs, c])[:, sea[c]].std().to(sampler.device)
+        for c in range(CHANNELS)
+    ])
 
     return scale.clamp(min=1e-3)[:, None, None]
 

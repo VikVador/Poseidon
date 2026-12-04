@@ -181,10 +181,13 @@ def training(config: dict) -> None:
     data, train = config["Data"], config["Training"]
     torch.manual_seed(train["seed"])
 
-    # The periods are small enough to stay on the GPU
+    # The training period stays on the GPU, or on the CPU when it is long (batches moved to the GPU)
     standardization = data.get("standardization", "global")
     train["standardization"] = standardization
-    sampler_train = PairSampler(*load_period(*data["dates_training"], device, standardization))
+    sampler_train = PairSampler(
+        *load_period(*data["dates_training"], data.get("states_device", "cuda"), standardization),
+        device=device,
+    )
     sampler_valid = PairSampler(*load_period(*data["dates_validation"], device, standardization))
 
     emulator = create_emulator(config["Wavelet"], config["Model"], data).to(device)
