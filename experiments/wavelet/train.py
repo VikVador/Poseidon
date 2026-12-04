@@ -31,6 +31,7 @@ from poseidon.wavelets.data import (
     fixed_pairs,
     increment_scale,
     load_period,
+    sea_mask,
 )
 from poseidon.wavelets.flow import WaveletFlow
 from poseidon.wavelets.network import WaveletUNet
@@ -123,6 +124,37 @@ def validate(emulator: WaveletFlow, days: tuple[Tensor, Tensor, Tensor]) -> Tens
 
 
 @torch.no_grad()
+def pushforward(
+    emulator: WaveletFlow, sampler: PairSampler, size: int, days_max: int, steps: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    r"""Draw pairs whose current state is predicted by the emulator a few days after a simulated one.
+
+    Arguments:
+        emulator : Wavelet flow.
+        sampler  : Pairs of the training period.
+        size     : Number of pairs.
+        days_max : Largest number of predicted days, the number being drawn between 1 and it.
+        steps    : Number of solver steps per predicted day.
+
+    Returns:
+        x      : Predicted states (B, C, Y, X).
+        x_next : Simulated states of the next days (B, C, Y, X).
+        date   : Sin/cos of the progress of the year of the predicted states (B, 2).
+    """
+
+    days = int(torch.randint(1, days_max + 1, ()))
+    states, dates = sampler.sequence(size, days + 1)
+    mask = sea_mask(states.device)
+
+    # The predictions are not differentiated, the emulator learns to bring its own states back to the simulation
+    x = states[:, 0]
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for k in range(days):
+            x = emulator.sample(x, dates[:, k], steps=steps, order=3) * mask
+
+    return x.float(), states[:, -1], dates[:, -2]
+
+
 def save_flow(
     emulator: WaveletFlow,
     days: tuple[Tensor, Tensor, Tensor],
@@ -219,6 +251,8 @@ def training(config: dict) -> None:
         "stem_norm", False
     ):
         name += f"_{config['Model'].get('upsampling', 'nearest')}_stemnorm{int(config['Model'].get('stem_norm', False))}"
+    if train.get("pushforward_days", 0) > 0:
+        name += f"_pf{train['pushforward_days']}"
     # The jobs of a same training share their run name, the next one being submitted if this one is stopped
     run_name = generate_run_name(name, run_id=get_run_id())
     folder = PATH_MODELS / run_name
@@ -278,6 +312,19 @@ def training(config: dict) -> None:
     start, snapshot = time.time(), 0.0
     for step in range(first, train["steps_max"] + 1):
         x, x_next, date = sampler_train.batch(train["batch_size"])
+        # Half of the batch starts from states predicted by the emulator, to learn from its own errors
+        if train.get("pushforward_days", 0) > 0:
+            half = train["batch_size"] // 2
+            predicted = pushforward(
+                emulator,
+                sampler_train,
+                half,
+                train["pushforward_days"],
+                train["pushforward_steps"],
+            )
+            x, x_next, date = (
+                torch.cat([a[half:], b]) for a, b in zip((x, x_next, date), predicted, strict=True)
+            )
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = emulator.loss(x, x_next, date)
         loss.backward()

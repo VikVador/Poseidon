@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from poseidon.wavelets import WAVELET_FILTERS
-from poseidon.wavelets.data import consecutive_pairs
+from poseidon.wavelets.data import PairSampler, consecutive_pairs
 from poseidon.wavelets.flow import WaveletFlow
 from poseidon.wavelets.network import WaveletUNet
 from poseidon.wavelets.transform import WaveletTransform, wavelet_matrix
@@ -83,6 +83,29 @@ def test_consecutive_pairs_edge() -> None:
     dates = ["2010-07-01", "2010-07-02", "2010-07-04", "2010-07-05"]
 
     assert consecutive_pairs(dates) == [0, 2]
+
+
+def test_sequence_typical() -> None:
+    r"""Determines if the sequences hold consecutive states with their dates."""
+
+    dates = [f"2010-07-{d:02d}" for d in range(1, 11)]
+    states = torch.arange(10.0)[:, None, None, None].expand(10, 2, 3, 4)
+    sampler = PairSampler(states, dates)
+    x, date = sampler.sequence(5, 3)
+
+    assert x.shape == (5, 4, 2, 3, 4) and date.shape == (5, 4, 2)
+    assert (x[:, 1:, 0, 0, 0] - x[:, :-1, 0, 0, 0] == 1).all()
+    assert torch.allclose(date, sampler.dates[x[:, :, 0, 0, 0].long()])
+
+
+def test_sequence_edge() -> None:
+    r"""Determines if a missing day is never inside a sequence."""
+
+    dates = ["2010-07-01", "2010-07-02", "2010-07-03", "2010-07-05", "2010-07-06"]
+    states = torch.arange(5.0)[:, None, None, None].expand(5, 1, 1, 1)
+    x, _ = PairSampler(states, dates).sequence(20, 2)
+
+    assert (x[:, 0, 0, 0, 0] == 0).all()
 
 
 def test_sample_order_edge() -> None:

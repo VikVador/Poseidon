@@ -105,6 +105,32 @@ class PairSampler:
             self.dates[i].to(self.device),
         )
 
+    def sequence(self, size: int, days: int) -> tuple[Tensor, Tensor]:
+        r"""Draw sequences of consecutive days.
+
+        Arguments:
+            size : Number of sequences.
+            days : Number of days after the first one.
+
+        Returns:
+            states : States of the sequences (B, days + 1, C, Y, X).
+            dates  : Sin/cos of the progress of the year of each state (B, days + 1, 2).
+        """
+
+        # A first day is kept if each of the following days is the next one of a pair
+        pairs = set(self.pairs.tolist())
+        starts = [i for i in pairs if all(i + k in pairs for k in range(days))]
+
+        # Security
+        assert len(starts) > 0, (
+            f"ERROR - No sequence of {days + 1} consecutive days in the period."
+        )
+
+        i = torch.tensor(starts)[torch.randint(len(starts), (size,))]
+        i = (i[:, None] + torch.arange(days + 1)).to(self.states.device)
+
+        return self.states[i].to(self.device), self.dates[i].to(self.device)
+
 
 def fixed_pairs(sampler: PairSampler, count: int) -> tuple[Tensor, Tensor, Tensor]:
     r"""Pairs spread evenly over a period, always the same, to follow the losses on the same days.
