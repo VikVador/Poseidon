@@ -49,7 +49,7 @@ Training:
     "lr_reference"           : [10000]
     "ema"                    : ["power"]
     "ema_stds"               : [[0.05, 0.10]]
-    "steps_snapshot"         : [2500]
+    "steps_snapshot"         : [1500]
 
 Model:
     "schedule"         : ["ve"]

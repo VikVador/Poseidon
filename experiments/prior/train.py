@@ -341,7 +341,7 @@ def training(
     optimizer_step              = 0 if state is None else state["optimizer_step"]
     batches                     = [(steps_update - optimizer_step) * steps_gradient_accumulation, None, None]
 
-    dataloader_training, dataloader_validation, _ = get_dataloaders(
+    dataloader_training, dataloader_validation, dataloader_check = get_dataloaders(
         batch_size         = batch_size_per_gpu,
         num_workers        = num_workers,
         prefetch_factor    = prefetch_factor,
@@ -507,6 +507,20 @@ def training(
                         losses[i] += forward_loss(ema_loss, batch, weights, device, precision, t) / len(dataloader_validation)
 
             losses          = [reduce_mean(l.item(), device) if is_distributed else l.item() for l in losses]
+
+            # With dates, the third loader reads the training days, on which the average is measured as on the
+            # validation days, so that both losses are drawn from the same noise levels
+            loss_check = None
+            if dates is not None:
+                checks = torch.zeros(len(SIGMAS_VALIDATION), device=device)
+                with torch.no_grad(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                    torch.manual_seed(rank)
+                    for batch in dataloader_check:
+                        for i, t in enumerate(times_validation):
+                            t = t.expand(len(batch[0]))
+                            checks[i] += forward_loss(ema_loss, batch, weights, device, precision, t) / len(dataloader_check)
+                checks     = [reduce_mean(l.item(), device) if is_distributed else l.item() for l in checks]
+                loss_check = sum(checks) / len(checks)
             loss_validation = sum(losses) / len(losses)
             losses_validation.append(loss_validation)
 
@@ -530,7 +544,8 @@ def training(
                         "Validation/Loss"           : loss_validation,
                         "Training/Loss (Window)"    : loss_training,
                         "Informations/Steps Update" : optimizer_step,
-                    } | {f"Validation/Loss (σ={s:.0e})": l for s, l in zip(SIGMAS_VALIDATION, losses, strict=True)} | weighting_logs)
+                    } | {f"Validation/Loss (σ={s:.0e})": l for s, l in zip(SIGMAS_VALIDATION, losses, strict=True)} | weighting_logs
+                      | ({} if loss_check is None else {"Training/Loss (Validation σ)": loss_check}))
 
                 if saving and loss_validation < loss_validation_best:
                     save(ema.module, config, run_path / "best-validation")
