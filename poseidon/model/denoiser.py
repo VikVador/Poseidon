@@ -3,17 +3,20 @@ r"""Denoiser of the states, an azula ViT with EDM preconditioning."""
 __all__ = [
     "LogitSchedule",
     "Backbone",
+    "DayEmbedding",
+    "LossWeighting",
     "create_denoiser",
     "load_matching_weights",
     "loss_denoiser",
     "noise_time",
+    "sample_time",
 ]
 
 import math
 import torch
 import torch.nn as nn
 
-from azula.denoise import KarrasDenoiser
+from azula.denoise import Denoiser, KarrasDenoiser, SimpleDenoiser
 from azula.nn.layers import SineEncoding
 from azula.nn.unet import UNet
 from azula.nn.vit import ViT
@@ -127,6 +130,75 @@ def float32_conv(conv: nn.Conv2d) -> Float32Conv2d:
     )
 
 
+class DayEmbedding(nn.Module):
+    r"""Creates an embedding of the day of the year, at a frequency of up to one radian per day.
+
+    Arguments:
+        features : Number of features D of the embedding.
+    """
+
+    def __init__(self, features: int = 256) -> None:
+        super().__init__()
+
+        self.encoding = SineEncoding(features, omega=1e3)
+        self.mlp = nn.Sequential(
+            nn.Linear(features, features),
+            nn.SiLU(),
+            nn.Linear(features, features),
+        )
+
+    def forward(self, date: Tensor) -> Tensor:
+        r"""Embed the date.
+
+        Arguments:
+            date : Sin/cos of the progress of the year (*, 2).
+
+        Returns:
+            embedding : Embedding of the day of the year (*, D).
+        """
+
+        # Two neighbouring days differ by 1 in the day of the year, but only by 0.017 in its sin/cos
+        day = (
+            torch.remainder(torch.atan2(date[..., 0], date[..., 1]), 2 * math.pi)
+            * 366
+            / (2 * math.pi)
+        )
+
+        return self.mlp(self.encoding(day))
+
+
+class LossWeighting(nn.Module):
+    r"""Creates the learned log-variance u(σ) of the denoising error at each noise level (EDM2).
+
+    Arguments:
+        features : Number of features of the encoding of the noise level.
+    """
+
+    def __init__(self, features: int = 128) -> None:
+        super().__init__()
+
+        # Dividing the error by exp(u) balances the noise levels in the gradient (Karras et al., 2024, arXiv 2312.02696)
+        self.encoding = SineEncoding(features, omega=1e3)
+        self.linear = nn.Linear(features, 1)
+
+        # Zero at the start, so that the loss begins as the usual EDM loss
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+
+    def forward(self, log_sigma: Tensor) -> Tensor:
+        r"""Compute the log-variance of the error.
+
+        Arguments:
+            log_sigma : Log noise levels log(σ/α), with shape (B,).
+
+        Returns:
+            u : Log-variance of the error at each noise level (B,), in float32.
+        """
+
+        with torch.autocast(device_type=log_sigma.device.type, enabled=False):
+            return self.linear(self.encoding(log_sigma.float())).squeeze(-1)
+
+
 class Backbone(nn.Module):
     r"""Creates the network of the denoiser, a ViT modulated by the noise level and the date, given the sin/cos mesh.
 
@@ -141,6 +213,7 @@ class Backbone(nn.Module):
         encoder_channels : Number of channels of each level of the U-Net around the ViT, without U-Net if empty.
         encoder_blocks   : Number of residual blocks of each level of the U-Net.
         date_channels    : Whether the date enters as two constant channels next to the mesh, instead of modulating.
+        date_embedding   : Embedding of the date that modulates, 'linear' (of its sin/cos) or 'day' (DayEmbedding).
         token_channels   : Features of the projection of the patches, before a linear layer to the width of the
                            blocks, 0 to project directly onto that width.
         config_vit       : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
@@ -154,10 +227,16 @@ class Backbone(nn.Module):
         encoder_channels: Sequence[int] = (),
         encoder_blocks: int = 2,
         date_channels: bool = False,
+        date_embedding: str = "linear",
         token_channels: int = 0,
         **config_vit: Any,
     ) -> None:
         super().__init__()
+
+        # Security
+        assert date_embedding in ("linear", "day"), (
+            f"ERROR - date_embedding must be 'linear' or 'day', got {date_embedding}."
+        )
 
         # The mesh is rebuilt at loading (not saved)
         self.register_buffer("mesh", get_weights_mesh(), persistent=False)
@@ -172,7 +251,9 @@ class Backbone(nn.Module):
         # The date modulates with the noise level, or enters next to the mesh so that the modulation is the noise alone
         self.date_channels = date_channels
         self.embedding_date = None
-        if not date_channels:
+        if not date_channels and date_embedding == "day":
+            self.embedding_date = DayEmbedding(mod_features)
+        elif not date_channels:
             self.embedding_date = nn.Sequential(
                 nn.Linear(2, mod_features),
                 nn.SiLU(),
@@ -269,9 +350,10 @@ def create_denoiser(
     sigma_max: float = 1e3,
     rho: float = 2.0,
     standardization: str = "global",
+    preconditioning: str = "karras",
     **config_backbone: Any,
-) -> KarrasDenoiser:
-    r"""Create the EDM denoiser of the states.
+) -> Denoiser:
+    r"""Create the denoiser of the states.
 
     Arguments:
         schedule        : Noise schedule, 'logit' (the paper), 've' (log-linear) or 'rectified' (both from azula).
@@ -279,6 +361,8 @@ def create_denoiser(
         sigma_max       : Largest noise level σ/α.
         rho             : Spread of the log noise levels of the logit schedule.
         standardization : Standardization of the states the denoiser learns, 'global' or 'daily' (see PoseidonDataset).
+        preconditioning : 'karras' (EDM, the network mixes the noise and the state) or 'clean' (the network predicts
+                          the clean state at every noise level, Li and He, 2025, arXiv 2511.13720).
         config_backbone : Keyword arguments of the Backbone.
 
     Returns:
@@ -295,8 +379,14 @@ def create_denoiser(
     assert schedule in schedules, (
         f"ERROR - schedule must be one of {list(schedules)}, got {schedule}."
     )
+    assert preconditioning in ("karras", "clean"), (
+        f"ERROR - preconditioning must be 'karras' or 'clean', got {preconditioning}."
+    )
 
-    denoiser = KarrasDenoiser(backbone=Backbone(**config_backbone), schedule=schedules[schedule]())
+    denoisers = {"karras": KarrasDenoiser, "clean": SimpleDenoiser}
+    denoiser = denoisers[preconditioning](
+        backbone=Backbone(**config_backbone), schedule=schedules[schedule]()
+    )
 
     # The states generated by the denoiser are brought back to physical units with the same standardization
     denoiser.standardization = standardization
@@ -358,21 +448,62 @@ def noise_time(schedule: Schedule, sigma: Tensor, iterations: int = 64) -> Tenso
     return ((low + high) / 2).to(sigma)
 
 
+def sample_time(
+    schedule: Schedule,
+    size: int,
+    distribution: str = "uniform",
+    mu: float = 0.0,
+    scale: float = 1.0,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    r"""Draw the times of the training noise levels.
+
+    Arguments:
+        schedule     : Noise schedule.
+        size         : Number of times B.
+        distribution : 'uniform' in time, or 'laplace' in log signal-to-noise ratio λ = -2 log(σ/α), centred on mu
+                       with a scale (Hang et al., 2024, arXiv 2407.03297).
+        mu           : Centre of the Laplace distribution of λ (0 is σ = α, where signal and noise balance).
+        scale        : Scale of the Laplace distribution of λ.
+        device       : Device of the times.
+
+    Returns:
+        t : Times in [0, 1] (B,), in float32.
+    """
+
+    # Security
+    assert distribution in ("uniform", "laplace"), (
+        f"ERROR - distribution must be 'uniform' or 'laplace', got {distribution}."
+    )
+    assert scale > 0, f"ERROR - scale must be positive, got {scale}."
+
+    if distribution == "uniform":
+        return torch.rand(size, device=device)
+
+    # Inverse of the cumulative distribution of Laplace, the levels beyond the schedule falling on its bounds
+    u = torch.rand(size, device=device, dtype=torch.float64) - 0.5
+    lambda_snr = mu - scale * torch.sign(u) * torch.log1p(-2 * u.abs())
+
+    return noise_time(schedule, torch.exp(-lambda_snr / 2)).float()
+
+
 def loss_denoiser(
-    denoiser: KarrasDenoiser,
+    denoiser: Denoiser,
     x: Tensor,
     weights: Tensor,
     t: Tensor | None = None,
+    weighting: LossWeighting | None = None,
     **kwargs: Any,
 ) -> Tensor:
     r"""Compute the weighted denoising loss of EDM over the sea pixels.
 
     Arguments:
-        denoiser : Denoiser of the states.
-        x        : Clean standardized states (B, C, Y, X), 0 on land.
-        weights  : Weights of each pixel (C, Y, X), 0 on land and summing to 1.
-        t        : Times (B,), uniform in [0, 1] if None.
-        kwargs   : Conditioning of the denoiser, e.g. the date.
+        denoiser  : Denoiser of the states.
+        x         : Clean standardized states (B, C, Y, X), 0 on land.
+        weights   : Weights of each pixel (C, Y, X), 0 on land and summing to 1.
+        t         : Times (B,), uniform in [0, 1] if None.
+        weighting : Learned log-variance u(σ) of the error, which divides it (EDM2), None for the plain EDM loss.
+        kwargs    : Conditioning of the denoiser, e.g. the date.
 
     Returns:
         loss : Mean over the batch of the weighted squared errors, in units of the noise-free output.
@@ -387,6 +518,17 @@ def loss_denoiser(
 
     # The weight λ = 1 + (α/σ)² gives each noise level an error of the order of 1
     x_hat = denoiser(x_t, t, **kwargs).mean.float()
-    error = (1 + (alpha_t / sigma_t) ** 2) * (x_hat - x) ** 2
+    lambda_t = 1 + (alpha_t / sigma_t) ** 2
 
-    return (weights * error).sum((-3, -2, -1)).mean()
+    # A network predicting the clean state cannot copy its input exactly, so its weight is bounded as in azula
+    if isinstance(denoiser, SimpleDenoiser):
+        lambda_t = lambda_t.clip(max=1e4)
+
+    error = (weights * lambda_t * (x_hat - x) ** 2).sum((-3, -2, -1))
+
+    if weighting is None:
+        return error.mean()
+
+    u = weighting(torch.log(sigma_t / alpha_t).flatten())
+
+    return (error / torch.exp(u) + u).mean()
