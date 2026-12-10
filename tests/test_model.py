@@ -182,6 +182,32 @@ def test_day_embedding_typical() -> None:
     assert not torch.allclose(y[0], y[1])
 
 
+def test_day_embedding_edge() -> None:
+    r"""Determines if the embedding is periodic, the end of a year meeting the start of the next one."""
+
+    torch.manual_seed(0)
+    embedding = DayEmbedding(features=64)
+    days = torch.tensor([365.999, 0.0]) * 2 * math.pi / 366
+    y = embedding(torch.stack([torch.sin(days), torch.cos(days)], dim=-1))
+
+    assert torch.allclose(y[0], y[1], atol=1e-2)
+
+
+@pytest.mark.integration
+def test_backbone_output_float32() -> None:
+    r"""Determines if the output of the backbone is in float32 under autocast in bfloat16."""
+
+    config = {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
+    backbone = Backbone(
+        mod_features=16, encoder_channels=[16], encoder_blocks=1, head_channels=8, **config
+    )
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        y = backbone(torch.randn(1, C, Y, X), torch.zeros(1), torch.zeros(1, 2))
+
+    assert y.dtype == torch.float32
+
+
 def test_noise_time_typical() -> None:
     r"""Determines if the bisection finds the times of noise levels, for the schedules of azula and of the paper."""
 

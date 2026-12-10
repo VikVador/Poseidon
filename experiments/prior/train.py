@@ -33,10 +33,11 @@ from poseidon.data.weights import get_weights_date, get_weights_loss
 from poseidon.model import (
     LossWeighting,
     create_denoiser,
+    errors_denoiser,
     load_matching_weights,
-    loss_denoiser,
     noise_time,
     sample_time,
+    weighted_loss,
 )
 from poseidon.optimization import PowerEMA, warmup_inverse_sqrt
 from poseidon.tools import (
@@ -146,7 +147,12 @@ class LossModule(torch.nn.Module):
         Returns:
             loss : Denoising loss.
         """
-        return loss_denoiser(self.denoiser, x, weights, t, weighting=self.weighting, date=date)
+        error, log_sigma = errors_denoiser(self.denoiser, x, weights, t, date=date)
+
+        # The plain mean of the errors is the quantity of the validation, logged next to the loss of the weighting
+        self.loss_plain = error.mean().detach()
+
+        return weighted_loss(error, log_sigma, self.weighting)
 
 
 def training(
@@ -349,6 +355,7 @@ def training(
         seed               = optimizer_step,
         path               = copy_days(cache, local_rank, is_distributed),
         dates              = dates,
+        dates_validation   = config_training.get("dates_validation"),
         standardization    = model.standardization,
     )
 
@@ -398,6 +405,8 @@ def training(
 
     loss_accumulator         = 0.0
     loss_logging_accumulator = 0.0
+    loss_plain_accumulator   = 0.0
+    loss_plain_logging       = 0.0
     loss_training_window     = 0.0
     updates_training_window  = 0
     gradient_norm            = float("inf")
@@ -427,6 +436,7 @@ def training(
             t = sample_time(model.schedule, batch_size_per_gpu, noise_distribution, noise_mu, noise_scale, device)
         loss = forward_loss(model_loss, batch, weights, device, precision, t)
         samples_seen += samples_per_step
+        loss_plain_accumulator += (model_loss.module if is_distributed else model_loss).loss_plain.item() / steps_gradient_accumulation
 
         # Gradient accumulation
         loss              = loss / steps_gradient_accumulation
@@ -450,7 +460,9 @@ def training(
         # Optimization step
         gradient_norm             = safe_gradient_step(optimizer=optimizer, grad_clip=1.0, scaler=scaler if scaler.is_enabled() else None)
         loss_logging_accumulator += loss_accumulator
-        loss_training_window     += loss_accumulator
+        loss_plain_logging       += loss_plain_accumulator
+        loss_training_window     += loss_plain_accumulator
+        loss_plain_accumulator    = 0.0
         updates_training_window  += 1
         loss_step                 = loss_accumulator
         loss_accumulator          = 0.0
@@ -465,14 +477,18 @@ def training(
         # Logging results, averaged over the logging window and the processes
         if optimizer_step % steps_logging == 0:
             loss_mean                = loss_logging_accumulator / steps_logging
+            loss_plain_mean          = loss_plain_logging / steps_logging
             loss_logging_accumulator = 0.0
+            loss_plain_logging       = 0.0
 
             if is_distributed:
-                loss_mean = reduce_mean(loss_mean, device)
+                loss_mean       = reduce_mean(loss_mean, device)
+                loss_plain_mean = reduce_mean(loss_plain_mean, device)
 
             if rank == 0 and optimizer_step > update_logged:
                 wandb.log({
                     "Training/Loss"              : loss_mean,
+                    "Training/Loss (Plain)"      : loss_plain_mean,
                     "Informations/Steps Update"  : optimizer_step,
                     "Informations/Samples Seen"  : samples_seen,
                     "Informations/Gradient Norm" : gradient_norm,
@@ -494,7 +510,8 @@ def training(
             loss_validation = sum(losses) / len(losses)
             losses_validation.append(loss_validation)
 
-            # The training loss of one batch is noisy, the mean since the last validation is what gets logged
+            # The training loss of one batch is noisy, the mean since the last validation is what gets logged, without
+            # the learned weighting so that it measures the same error as the validation
             loss_training           = loss_training_window / updates_training_window
             loss_training_window    = 0.0
             updates_training_window = 0

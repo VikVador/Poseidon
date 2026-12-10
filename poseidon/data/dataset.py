@@ -280,13 +280,15 @@ def untransform(x: Tensor) -> Tensor:
 
 def get_datasets(
     dates: tuple[str, str] | None = None,
+    dates_validation: tuple[str, str] | None = None,
     **kwargs,
 ) -> tuple[PoseidonDataset, PoseidonDataset, PoseidonDataset]:
     r"""Create the training, validation and test datasets.
 
     Arguments:
-        dates  : First and last dates of a part of the training split used by all three datasets, to overfit it.
-        kwargs : Forwarded to PoseidonDataset.
+        dates            : First and last dates of a part of the training split used by all three datasets, to overfit it.
+        dates_validation : First and last dates of another part of the training split used by the validation, with dates.
+        kwargs           : Forwarded to PoseidonDataset.
 
     Returns:
         train : Training dataset.
@@ -294,7 +296,14 @@ def get_datasets(
         test  : Test dataset.
     """
 
+    # Security
+    assert dates_validation is None or dates is not None, "ERROR - dates_validation needs dates."
+
     if dates is not None:
-        return tuple(PoseidonDataset("training", *dates, **kwargs) for _ in SPLITS)
+        datasets = [PoseidonDataset("training", *dates, **kwargs) for _ in SPLITS]
+        # The validation reads other days, e.g. the next year, to see whether the training generalizes
+        if dates_validation is not None:
+            datasets[1] = PoseidonDataset("training", *dates_validation, **kwargs)
+        return tuple(datasets)
 
     return tuple(PoseidonDataset(split, **kwargs) for split in SPLITS)

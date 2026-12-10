@@ -6,10 +6,12 @@ __all__ = [
     "DayEmbedding",
     "LossWeighting",
     "create_denoiser",
+    "errors_denoiser",
     "load_matching_weights",
     "loss_denoiser",
     "noise_time",
     "sample_time",
+    "weighted_loss",
 ]
 
 import math
@@ -131,7 +133,7 @@ def float32_conv(conv: nn.Conv2d) -> Float32Conv2d:
 
 
 class DayEmbedding(nn.Module):
-    r"""Creates an embedding of the day of the year, at a frequency of up to one radian per day.
+    r"""Creates an embedding of the day of the year, with harmonics of the year down to a period of a few days.
 
     Arguments:
         features : Number of features D of the embedding.
@@ -140,7 +142,10 @@ class DayEmbedding(nn.Module):
     def __init__(self, features: int = 256) -> None:
         super().__init__()
 
-        self.encoding = SineEncoding(features, omega=1e3)
+        # Integer harmonics keep the embedding periodic, the 31st of December being next to the 1st of January
+        self.register_buffer(
+            "harmonics", torch.arange(1, features // 2 + 1).float(), persistent=False
+        )
         self.mlp = nn.Sequential(
             nn.Linear(features, features),
             nn.SiLU(),
@@ -157,14 +162,11 @@ class DayEmbedding(nn.Module):
             embedding : Embedding of the day of the year (*, D).
         """
 
-        # Two neighbouring days differ by 1 in the day of the year, but only by 0.017 in its sin/cos
-        day = (
-            torch.remainder(torch.atan2(date[..., 0], date[..., 1]), 2 * math.pi)
-            * 366
-            / (2 * math.pi)
-        )
+        # Two neighbouring days differ by only 0.017 in the sin/cos of the year, but by up to 2 radians in its harmonics
+        angle = torch.atan2(date[..., 0], date[..., 1]).float()[..., None] * self.harmonics
+        encoding = torch.cat([torch.sin(angle), torch.cos(angle)], dim=-1)
 
-        return self.mlp(self.encoding(day))
+        return self.mlp(encoding.to(date))
 
 
 class LossWeighting(nn.Module):
@@ -299,6 +301,13 @@ class Backbone(nn.Module):
             self.unet.bottleneck = vit
             self.unet.in_proj = float32_conv(self.unet.in_proj)
 
+        # The output leaves the residual stream in float32 too, as a network predicting the clean state must give back
+        # differences smaller than the rounding of bfloat16 (0.4 %)
+        if self.unet is None:
+            vit.out_proj = Float32Linear(vit.out_proj.in_features, vit.out_proj.out_features)
+        else:
+            self.unet.out_proj = float32_conv(self.unet.out_proj)
+
         # A single level U-Net is a stack of modulated residual convolutions, given the noisy states and the ViT output
         self.head = None
         if head_channels > 0:
@@ -312,8 +321,10 @@ class Backbone(nn.Module):
                 spatial=2,
             )
 
-            # The first convolution sees the small noise as differences between neighbouring pixels, in float32
+            # The first convolution sees the small noise as differences between neighbouring pixels, and the last
+            # one gives back the state, both in float32
             self.head.in_proj = float32_conv(self.head.in_proj)
+            self.head.out_proj = float32_conv(self.head.out_proj)
 
     def forward(self, x_t: Tensor, c_time: Tensor, date: Tensor) -> Tensor:
         r"""Predict the preconditioned output of the denoiser.
@@ -487,6 +498,47 @@ def sample_time(
     return noise_time(schedule, torch.exp(-lambda_snr / 2)).float()
 
 
+def errors_denoiser(
+    denoiser: Denoiser,
+    x: Tensor,
+    weights: Tensor,
+    t: Tensor | None = None,
+    **kwargs: Any,
+) -> tuple[Tensor, Tensor]:
+    r"""Compute the weighted denoising error of EDM over the sea pixels, for each state of a batch.
+
+    Arguments:
+        denoiser : Denoiser of the states.
+        x        : Clean standardized states (B, C, Y, X), 0 on land.
+        weights  : Weights of each pixel (C, Y, X), 0 on land and summing to 1.
+        t        : Times (B,), uniform in [0, 1] if None.
+        kwargs   : Conditioning of the denoiser, e.g. the date.
+
+    Returns:
+        error     : Weighted squared error of each state (B,), in units of the noise-free output.
+        log_sigma : Log noise level log(σ/α) of each state (B,).
+    """
+
+    if t is None:
+        t = torch.rand(len(x), device=x.device)
+
+    alpha_t, sigma_t = denoiser.schedule(t)
+    alpha_t, sigma_t = alpha_t[:, None, None, None], sigma_t[:, None, None, None]
+    x_t = alpha_t * x + sigma_t * torch.randn_like(x)
+
+    # The weight λ = 1 + (α/σ)² gives each noise level an error of the order of 1
+    x_hat = denoiser(x_t, t, **kwargs).mean.float()
+    lambda_t = 1 + (alpha_t / sigma_t) ** 2
+
+    # A network predicting the clean state cannot copy its input exactly, so its weight is bounded as in azula
+    if isinstance(denoiser, SimpleDenoiser):
+        lambda_t = lambda_t.clip(max=1e4)
+
+    error = (weights * lambda_t * (x_hat - x) ** 2).sum((-3, -2, -1))
+
+    return error, torch.log(sigma_t / alpha_t).flatten()
+
+
 def loss_denoiser(
     denoiser: Denoiser,
     x: Tensor,
@@ -509,26 +561,28 @@ def loss_denoiser(
         loss : Mean over the batch of the weighted squared errors, in units of the noise-free output.
     """
 
-    if t is None:
-        t = torch.rand(len(x), device=x.device)
+    error, log_sigma = errors_denoiser(denoiser, x, weights, t, **kwargs)
 
-    alpha_t, sigma_t = denoiser.schedule(t)
-    alpha_t, sigma_t = alpha_t[:, None, None, None], sigma_t[:, None, None, None]
-    x_t = alpha_t * x + sigma_t * torch.randn_like(x)
+    return weighted_loss(error, log_sigma, weighting)
 
-    # The weight λ = 1 + (α/σ)² gives each noise level an error of the order of 1
-    x_hat = denoiser(x_t, t, **kwargs).mean.float()
-    lambda_t = 1 + (alpha_t / sigma_t) ** 2
 
-    # A network predicting the clean state cannot copy its input exactly, so its weight is bounded as in azula
-    if isinstance(denoiser, SimpleDenoiser):
-        lambda_t = lambda_t.clip(max=1e4)
+def weighted_loss(
+    error: Tensor, log_sigma: Tensor, weighting: LossWeighting | None = None
+) -> Tensor:
+    r"""Average the denoising errors of a batch, divided by their learned variance if a weighting is given.
 
-    error = (weights * lambda_t * (x_hat - x) ** 2).sum((-3, -2, -1))
+    Arguments:
+        error     : Weighted squared error of each state (B,).
+        log_sigma : Log noise level log(σ/α) of each state (B,).
+        weighting : Learned log-variance u(σ) of the error (EDM2), None for the plain mean.
+
+    Returns:
+        loss : Mean over the batch.
+    """
 
     if weighting is None:
         return error.mean()
 
-    u = weighting(torch.log(sigma_t / alpha_t).flatten())
+    u = weighting(log_sigma)
 
     return (error / torch.exp(u) + u).mean()

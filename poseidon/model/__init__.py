@@ -6,8 +6,10 @@ from .denoiser import (
     LogitSchedule,
     LossWeighting,
     create_denoiser,
+    errors_denoiser,
     load_matching_weights,
     loss_denoiser,
     noise_time,
     sample_time,
+    weighted_loss,
 )

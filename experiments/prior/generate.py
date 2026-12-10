@@ -1,0 +1,86 @@
+r"""Generate states from a checkpoint of the prior and draw them next to the simulation, to follow a training."""
+
+import argparse
+import numpy as np
+import torch
+
+from pathlib import Path
+
+from poseidon.data import DATASET_VARIABLES
+from poseidon.data.dataset import PoseidonDataset
+from poseidon.data.weights import get_coordinates
+from poseidon.diagnostics import NAMES
+from poseidon.diagnostics.figures import channel, depth_label, plot_maps, save
+from poseidon.diagnostics.generate import generate, load_denoiser
+
+# fmt: off
+#
+# One day per season of 2011, the year of the validation, and the depths of the maps [m]
+DATES  = ["2011-01-15", "2011-04-15", "2011-07-15", "2011-10-15"]
+DEPTHS = [0, 50]
+
+# Variables whose panels each get their own colour scale, so that their structures stand out
+PER_PANEL = ("DOX", "votemper")
+
+
+def generate_maps(checkpoint: str, folder: Path, members: int = 2, steps: int = 256) -> dict[str, np.ndarray]:
+    r"""Generate states at fixed dates and seeds, and draw each variable at the surface and at 50 m.
+
+    Arguments:
+        checkpoint : Folder of the checkpoint in PATH_MODELS, e.g. 'PRIOR_..._ABCD/snapshots/00010000-0.100'.
+        folder     : Folder of the figures, one PNG per variable and depth.
+        members    : Number of states generated per date.
+        steps      : Number of steps of the sampler.
+
+    Returns:
+        fields : Drawn fields of the generated states (len(DATES), members, Y, X), keyed by 'var_depth', and of the
+                 simulation (len(DATES), Y, X), keyed by 'simulation_var_depth' [physical units].
+    """
+
+    # Security
+    assert members > 0, f"ERROR - members must be positive, got {members}."
+
+    device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    denoiser = load_denoiser(checkpoint, device)
+    days     = [PoseidonDataset("training", d, d, standardization=denoiser.standardization) for d in DATES]
+    mask     = days[0].mask.to(device)
+
+    # The same noise at every checkpoint, so that the maps of two checkpoints differ only by the network
+    torch.manual_seed(0)
+    x_gen  = generate(denoiser, [d for d in DATES for _ in range(members)], steps, batch_size=len(DATES) * members)
+    x_gen  = days[0].unstandardize(x_gen, [d for d in DATES for _ in range(members)]).masked_fill(mask == 0, float("nan"))
+    x_gen  = x_gen.unflatten(0, (len(DATES), members))
+    x_true = torch.stack([day[0][0] for day in days]).to(device)
+    x_true = days[0].unstandardize(x_true, DATES).masked_fill(mask == 0, float("nan"))
+
+    _, _, depth = get_coordinates()
+    fields = {}
+    for var in DATASET_VARIABLES:
+        for target in DEPTHS[: 1 if var == "ssh" else None]:
+            level = int(np.abs(depth - target).argmin())
+            c     = channel(var, level)
+            maps  = {
+                date: {"Simulation": x[c].cpu().numpy()} | {f"Generated #{i + 1}": g[i, c].cpu().numpy() for i in range(members)}
+                for date, x, g in zip(DATES, x_true, x_gen, strict=True)
+            }
+            save(plot_maps(maps, var, title=f"{NAMES[var]} ({depth_label(var, level)})", per_panel=var in PER_PANEL), folder / f"{var}_{target}m")
+            fields[f"{var}_{target}m"] = x_gen[:, :, c].cpu().numpy()
+            fields[f"simulation_{var}_{target}m"] = x_true[:, c].cpu().numpy()
+
+    return fields
+
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(description="Generate states from a checkpoint of the prior and draw them.")
+    parser.add_argument("--checkpoint", "-m", type=str, required=True, help="Folder of the checkpoint in PATH_MODELS.")
+    parser.add_argument("--folder", "-f", type=str, required=True, help="Folder of the figures.")
+    parser.add_argument("--members", type=int, default=2, help="Number of states generated per date.")
+    parser.add_argument("--steps", type=int, default=256, help="Number of steps of the sampler.")
+
+    args   = parser.parse_args()
+    folder = Path(args.folder)
+    fields = generate_maps(args.checkpoint, folder, args.members, args.steps)
+
+    # Only the drawn fields are kept, small enough to compare the checkpoints later, the states being regenerated at will
+    np.savez_compressed(folder / "fields.npz", **fields)
