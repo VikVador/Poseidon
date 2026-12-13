@@ -17,12 +17,10 @@ from pathlib import Path
 from shaggy.distributed import reduce_mean, setup_distributed
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
-from shaggy.schedulers import warmup_cosine_decay
 from shaggy.tools import load_config, load_weights, save
 from shaggy.training import has_stagnated, load_state, save_state
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 import poseidon
 
@@ -34,7 +32,6 @@ from poseidon.model import (
     LossWeighting,
     create_denoiser,
     errors_denoiser,
-    load_matching_weights,
     noise_time,
     sample_time,
     weighted_loss,
@@ -98,7 +95,7 @@ def forward_loss(
     weights   : Tensor,
     device    : torch.device,
     precision : torch.dtype,
-    t         : Tensor | None = None,
+    t         : Tensor,
 ) -> Tensor:
     r"""Noise the states of a batch and compute the denoising loss.
 
@@ -108,7 +105,7 @@ def forward_loss(
         weights   : Weight of each pixel in the loss (C, Y, X).
         device    : Target device.
         precision : Data type of the computations of the network, bfloat16, float16 or float32.
-        t         : Times of the noise levels (B,), uniform if None.
+        t         : Times of the noise levels (B,).
 
     Returns:
         loss : Denoising loss.
@@ -127,7 +124,7 @@ class LossModule(torch.nn.Module):
 
     Arguments:
         denoiser  : Denoiser of the states.
-        weighting : Learned log-variance u(σ) of the error (EDM2), None for the plain EDM loss.
+        weighting : Learned log-variance u(σ) of the error (EDM2), None for the plain mean of the errors.
     """
 
     def __init__(self, denoiser: torch.nn.Module, weighting: LossWeighting | None = None) -> None:
@@ -135,13 +132,13 @@ class LossModule(torch.nn.Module):
         self.denoiser  = denoiser
         self.weighting = weighting
 
-    def forward(self, x: Tensor, weights: Tensor, t: Tensor | None, date: Tensor) -> Tensor:
+    def forward(self, x: Tensor, weights: Tensor, t: Tensor, date: Tensor) -> Tensor:
         r"""Compute the denoising loss.
 
         Arguments:
             x       : Clean standardized states (B, C, Y, X).
             weights : Weight of each pixel in the loss (C, Y, X).
-            t       : Times of the noise levels (B,), uniform if None.
+            t       : Times of the noise levels (B,).
             date    : Sin/cos of the progress of the year of the states (B, 2).
 
         Returns:
@@ -166,7 +163,7 @@ def training(
 
     Arguments:
         config_state    : Saving option, checkpoint to resume from and whether its optimizer state is resumed too.
-        config_training : Batch sizes, optimizer steps, learning rate schedule, EMA, validation and stopping.
+        config_training : Batch sizes, optimizer steps, learning rate, noise levels, EMA, validation and stopping.
         config_model    : Noise levels and architecture of the denoiser.
         config_wandb    : Weights & Biases entity, project and mode.
         config_cluster  : Slurm resources and number of jobs that may resume the training after the first one.
@@ -198,11 +195,14 @@ def training(
         dates,
         compile_model,
         precision,
-        ema_decay,
         lr_start,
         lr_peak,
-        lr_end,
+        lr_reference,
         warmup_steps,
+        noise_mu,
+        noise_scale,
+        ema_stds,
+        steps_snapshot,
     ) = (
         config_state["saving"],
         config_state["checkpoint_name"],
@@ -222,74 +222,40 @@ def training(
         config_training["dates"],
         config_training["compile"],
         getattr(torch, config_training["precision"]),
-        config_training["ema_decay"],
         config_training["learning_rate_start"],
         config_training["learning_rate_peak"],
-        config_training["learning_rate_end"],
+        config_training["lr_reference"],
         config_training["warmup_steps"],
+        config_training["noise_mu"],
+        config_training["noise_scale"],
+        config_training["ema_stds"],
+        config_training["steps_snapshot"],
     )
-
-    # Options of the long trainings (EDM2 and Hang et al., 2024), off by default so that older configurations do not change
-    weighting_learned  = config_training.get("loss_weighting_learned", False)
-    noise_distribution = config_training.get("noise_distribution", "uniform")
-    noise_mu           = config_training.get("noise_mu", 0.0)
-    noise_scale        = config_training.get("noise_scale", 1.0)
-    lr_schedule        = config_training.get("lr_schedule", "cosine")
-    lr_reference       = config_training.get("lr_reference", warmup_steps)
-    ema_profile        = config_training.get("ema", "fixed")
-    ema_stds           = config_training.get("ema_stds", [0.05, 0.10])
-    steps_snapshot     = config_training.get("steps_snapshot", steps_checkpoint)
 
     # Security
     samples_per_step = batch_size_per_gpu * world_size
-    assert lr_schedule in ("cosine", "inverse_sqrt"), f"ERROR - lr_schedule must be 'cosine' or 'inverse_sqrt', got {lr_schedule}."
-    assert ema_profile in ("fixed", "power"), f"ERROR - ema must be 'fixed' or 'power', got {ema_profile}."
-    assert noise_distribution == "uniform" or config_training.get("sigma_train") is None, "ERROR - sigma_train already sets the training noise levels, keep noise_distribution 'uniform'."
     assert samples_validation % samples_per_step == 0, f"ERROR - samples_validation counts the days of all the GPUs, it must be a multiple of {samples_per_step}, got {samples_validation}."
 
     # The denoiser is built from scratch or from the configuration of a checkpoint
     config = config_model if checkpoint_name is None else OmegaConf.to_container(load_config(PATH_MODELS / checkpoint_name))
-
-    # The network only sees log(σ), so a checkpoint can be fine-tuned on the noise levels of another schedule
-    if checkpoint_name is not None:
-        config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization") if key in config_model}
-
-    # A checkpoint of another architecture gives the blocks of its ViT, the new layers being initialized
-    architecture = ("patch_size", "encoder_channels", "date_channels", "mod_features", "hid_blocks", "encoder_blocks", "checkpointing")
-    architecture_changed = checkpoint_name is not None and any(config.get(key) != config_model.get(key) for key in architecture[:5])
-    if architecture_changed:
-        config |= {key: config_model[key] for key in architecture if key in config_model}
-
     model  = create_denoiser(**config).to(device)
-    if architecture_changed:
-        state    = torch.load(PATH_MODELS / checkpoint_name / "model.pth", map_location=device, weights_only=True)
-        prefixes = {"backbone.vit.": "backbone.unet.bottleneck."} if config.get("encoder_channels") and not any(".unet." in name for name in state) else None
-        skipped  = load_matching_weights(model, state, prefixes)
-        # New blocks of a deeper ViT start as the identity (zero gates), the blocks of the checkpoint must all be loaded
-        renamed = {name.replace(*next(iter(prefixes.items())), 1) if prefixes else name for name in state}
-        assert not any(name in renamed and (".vit." in name or ".bottleneck." in name) and (".msa." in name or ".ffn." in name) for name in skipped), f"ERROR - The attention and feed-forward layers of the ViT of the checkpoint must be loaded, got {skipped}."
-        print(f"Initialized layers: {sorted({name.rsplit('.', 1)[0] for name in skipped})}")
-        model.train()
-    elif checkpoint_name is not None:
+    if checkpoint_name is not None:
         model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
 
     # The validation uses the weights of the training, so that both losses measure the same thing
-    weights = get_weights_loss(config_training.get("loss_weighting", "level"), device=device)
+    weights = get_weights_loss(config_training["loss_weighting"], device=device)
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
-    run_name      = generate_run_name(f"PRIOR_hc{config['hid_channels']}_hb{config['hid_blocks']}_ps{config['patch_size']}_hd{config.get('head_channels', 0)}" + ("_unet" if config.get("encoder_channels") else ""), previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRIOR_hc{config['hid_channels']}_hb{config['hid_blocks']}_ps{config['patch_size']}_hd{config['head_channels']}_unet", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
-    # The exponential moving average of the weights is the model used for sampling, or the widest of the power
-    # averages whose snapshots rebuild an average of any width after the training (reconstruct_ema.py)
-    if ema_profile == "power":
-        ema = PowerEMA(model, ema_stds)
-    else:
-        ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema_decay))
+    # The widest of the power averages is the model used for sampling, their snapshots rebuilding an average of any
+    # width after the training (reconstruct_ema.py)
+    ema = PowerEMA(model, ema_stds)
 
     # The learned weighting of the noise levels is trained with the denoiser but only used in its loss
-    weighting = LossWeighting().to(device) if weighting_learned else None
+    weighting = LossWeighting().to(device)
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
     state_path = run_path / "last" / "state.pt"
@@ -298,8 +264,7 @@ def training(
         state = load_state(state_path, device)
         model = load_weights(model, run_path / "last", device=str(device)).train()
         ema.load_state_dict(state["ema"])
-        if weighting is not None and state.get("weighting") is not None:
-            weighting.load_state_dict(state["weighting"])
+        weighting.load_state_dict(state["weighting"])
         if rank == 0:
             print(f"Resuming {run_name} at update {state['optimizer_step']}", flush=True)
     elif checkpoint_name is not None and resume_optimizer:
@@ -307,12 +272,10 @@ def training(
         assert state_path_resumed.exists(), f"ERROR - No optimizer state in {checkpoint_name}, use its last/ folder or resume_optimizer: false."
         state = load_state(state_path_resumed, device)
 
-        # Continuing a run also continues its average and its weighting, unless the architecture changed
-        if not architecture_changed:
-            ema.load_state_dict(state["ema"])
-            if weighting is not None and state.get("weighting") is not None:
-                weighting.load_state_dict(state["weighting"])
-    elif checkpoint_name is not None and weighting is not None:
+        # Continuing a run also continues its average and its weighting
+        ema.load_state_dict(state["ema"])
+        weighting.load_state_dict(state["weighting"])
+    elif checkpoint_name is not None:
         # A fresh optimizer still starts from the weighting learned with the checkpoint, kept in the state of its run
         candidates = [PATH_MODELS / checkpoint_name / "state.pt", PATH_MODELS / Path(checkpoint_name).parts[0] / "last" / "state.pt"]
         path = next((p for p in candidates if p.exists()), None)
@@ -381,28 +344,18 @@ def training(
 
     # Setting up training tools
     optimizer = SOAP(
-        list(model.parameters()) + ([] if weighting is None else list(weighting.parameters())),
+        list(model.parameters()) + list(weighting.parameters()),
         lr=lr_peak,
         max_precond_size=1024,
     )
 
-    if lr_schedule == "inverse_sqrt":
-        scheduler = warmup_inverse_sqrt(
-            optimizer       = optimizer,
-            lr_start        = lr_start,
-            lr_peak         = lr_peak,
-            warmup_steps    = warmup_steps,
-            reference_steps = lr_reference,
-        )
-    else:
-        scheduler = warmup_cosine_decay(
-            optimizer    = optimizer,
-            lr_start     = lr_start,
-            lr_peak      = lr_peak,
-            lr_end       = lr_end,
-            warmup_steps = warmup_steps,
-            total_steps  = steps_update,
-        )
+    scheduler = warmup_inverse_sqrt(
+        optimizer       = optimizer,
+        lr_start        = lr_start,
+        lr_peak         = lr_peak,
+        warmup_steps    = warmup_steps,
+        reference_steps = lr_reference,
+    )
 
     # The learning rate schedule and the moments of the optimizer come back with a state, not with the weights alone
     if state is not None:
@@ -424,12 +377,6 @@ def training(
     loss_validation_best     = float("inf") if state is None else state["loss_validation_best"]
     times_validation         = noise_time(model.schedule, torch.tensor(SIGMAS_VALIDATION, device=device))
 
-    # A fraction of the training noise levels can be drawn in the range where the structures form, the others over
-    # the whole schedule, so that the high noise levels the sampling starts from are not forgotten
-    sigma_train = config_training.get("sigma_train")
-    fraction    = config_training.get("sigma_train_fraction", 1.0)
-    times_train = None if sigma_train is None else noise_time(model.schedule, torch.tensor(sigma_train, device=device))
-
     # Waiting for processes to be ready
     if is_distributed:
         dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
@@ -437,12 +384,7 @@ def training(
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss
-        t = None
-        if times_train is not None:
-            t = times_train[0] + (times_train[1] - times_train[0]) * torch.rand(batch_size_per_gpu, device=device)
-            t = torch.where(torch.rand_like(t) < fraction, t, torch.rand_like(t))
-        elif noise_distribution != "uniform":
-            t = sample_time(model.schedule, batch_size_per_gpu, noise_distribution, noise_mu, noise_scale, device)
+        t    = sample_time(model.schedule, batch_size_per_gpu, noise_mu, noise_scale, device)
         loss = forward_loss(model_loss, batch, weights, device, precision, t)
         samples_seen += samples_per_step
         loss_plain_accumulator += (model_loss.module if is_distributed else model_loss).loss_plain.item() / steps_gradient_accumulation
@@ -541,11 +483,9 @@ def training(
 
             if rank == 0:
                 # The learned log-variance of the error shows which noise levels the network still learns
-                weighting_logs = {}
-                if weighting is not None:
-                    with torch.no_grad():
-                        u = weighting(torch.log(torch.tensor(SIGMAS_VALIDATION, device=device))).tolist()
-                    weighting_logs = {f"Weighting/u (σ={s:.0e})": v for s, v in zip(SIGMAS_VALIDATION, u, strict=True)}
+                with torch.no_grad():
+                    u = weighting(torch.log(torch.tensor(SIGMAS_VALIDATION, device=device))).tolist()
+                weighting_logs = {f"Weighting/u (σ={s:.0e})": v for s, v in zip(SIGMAS_VALIDATION, u, strict=True)}
 
                 # A job can stop during a validation, after logging the training loss of this same update
                 if optimizer_step >= update_logged:
@@ -568,7 +508,7 @@ def training(
         is_last = stop or optimizer_step == steps_update
 
         # The snapshots of the power averages are kept, an average of any width being a combination of them
-        if saving and rank == 0 and ema_profile == "power" and (optimizer_step % steps_snapshot == 0 or is_last):
+        if saving and rank == 0 and (optimizer_step % steps_snapshot == 0 or is_last):
             for std, average in zip(ema.stds, ema.averages, strict=True):
                 save(average, config, run_path / "snapshots" / f"{optimizer_step:08d}-{std:.3f}")
 
@@ -581,7 +521,7 @@ def training(
                 "optimizer"            : optimizer.state_dict(),
                 "scheduler"            : scheduler.state_dict(),
                 "ema"                  : ema.state_dict(),
-                "weighting"            : None if weighting is None else weighting.state_dict(),
+                "weighting"            : weighting.state_dict(),
                 "losses_validation"    : losses_validation,
                 "loss_validation_best" : loss_validation_best,
             })

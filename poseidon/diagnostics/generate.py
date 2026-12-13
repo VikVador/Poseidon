@@ -7,10 +7,10 @@ __all__ = [
 
 import torch
 
-from azula.denoise import KarrasDenoiser
+from azula.denoise import Denoiser
 from azula.guidance import MMPSDenoiser
 from azula.linalg.covariance import IsotropicCovariance
-from azula.sample import DDIMSampler, PCSampler, zABSampler
+from azula.sample import zABSampler
 from collections.abc import Callable
 from omegaconf import OmegaConf
 from shaggy.tools import load_config, load_weights
@@ -22,7 +22,7 @@ from poseidon.data.weights import get_weights_date
 from poseidon.model import create_denoiser
 
 
-def load_denoiser(checkpoint: str, device: torch.device | str | None = None) -> KarrasDenoiser:
+def load_denoiser(checkpoint: str, device: torch.device | str | None = None) -> Denoiser:
     r"""Load a denoiser, frozen, from a checkpoint.
 
     Arguments:
@@ -45,7 +45,7 @@ def load_denoiser(checkpoint: str, device: torch.device | str | None = None) -> 
 
 
 def generate(
-    denoiser: KarrasDenoiser,
+    denoiser: Denoiser,
     dates: list[str],
     steps: int = 256,
     batch_size: int = 16,
@@ -53,9 +53,6 @@ def generate(
     A: Callable[[Tensor], Tensor] | None = None,
     iterations: int = 1,
     order: int = 3,
-    eta: float = 0.0,
-    corrections: int = 0,
-    delta: float = 0.01,
 ) -> Tensor:
     r"""Generate states from the prior p(x | d), or from the posterior p(x | y, d) with MMPS.
 
@@ -68,9 +65,6 @@ def generate(
         A           : Whitened observation operator, (B, C, Y, X) to (B, D), with y ~ N(A(x), I).
         iterations  : Number of GMRES iterations of MMPS.
         order       : Order of the Adams-Bashforth sampler.
-        eta         : Stochasticity of the DDIM sampler used instead when positive, 1 for DDPM.
-        corrections : Langevin corrections per step of the predictor-corrector sampler, used instead if positive.
-        delta       : Amplitude of the corrections, in [0, 1].
 
     Returns:
         x : Standardized states (len(dates), C, Y, X), in float32 on the device of the denoiser.
@@ -85,15 +79,8 @@ def generate(
             denoiser, y=y, A=A, cov_y=IsotropicCovariance(1.0), iterations=iterations
         )
 
-    # The deterministic multistep sampler of the paper, or a stochastic one that corrects the errors of the denoiser
-    if corrections > 0:
-        sampler = PCSampler(
-            denoiser, corrections=corrections, delta=delta, steps=steps, silent=True
-        )
-    elif eta > 0:
-        sampler = DDIMSampler(denoiser, eta=eta, steps=steps, silent=True)
-    else:
-        sampler = zABSampler(denoiser, order=order, steps=steps, silent=True)
+    # The deterministic multistep sampler of the paper
+    sampler = zABSampler(denoiser, order=order, steps=steps, silent=True)
 
     states = []
     for start in range(0, len(dates), batch_size):

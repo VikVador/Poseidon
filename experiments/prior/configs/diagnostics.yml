@@ -18,4 +18,3 @@ Prior:
     "shown"      : [3]
     "steps"      : [256]
     "batch_size" : [16]
-    "eta"        : [0.0]

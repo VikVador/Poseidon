@@ -4,16 +4,15 @@ import math
 import pytest
 import torch
 
-from azula.denoise import KarrasDenoiser, SimpleDenoiser
+from azula.denoise import SimpleDenoiser
 from azula.noise import RectifiedSchedule, VESchedule
 
 from poseidon.data import C, X, Y
 from poseidon.model import (
     Backbone,
     DayEmbedding,
-    LogitSchedule,
     LossWeighting,
-    load_matching_weights,
+    create_denoiser,
     loss_denoiser,
     noise_time,
     sample_time,
@@ -28,9 +27,9 @@ class Identity(torch.nn.Module):
         self.weight = torch.nn.Parameter(torch.zeros(()))
 
     def forward(self, x_t: torch.Tensor, c_time: torch.Tensor) -> torch.Tensor:
-        r"""Return the scaled noisy input, such that c_skip x_t + c_out x_t / c_in = x_t."""
-        sigma = torch.exp(c_time).reshape(-1, 1, 1, 1)
-        return x_t * sigma + self.weight
+        r"""Return the noisy input, undoing its scaling c_in = 1 / sqrt(1 + σ²)."""
+        scale = torch.sqrt(1 + torch.exp(2 * c_time)).reshape(-1, 1, 1, 1)
+        return x_t * scale + self.weight
 
 
 class Zero(torch.nn.Module):
@@ -41,38 +40,18 @@ class Zero(torch.nn.Module):
         return torch.zeros_like(x_t)
 
 
-def test_logit_schedule_typical() -> None:
-    r"""Determines if the schedule spans exactly [σ_min, σ_max], increases, and is inverted by time."""
-
-    schedule = LogitSchedule(sigma_min=1e-4, sigma_max=1e4, rho=2.0)
-    t = torch.linspace(0, 1, 11, dtype=torch.float64)
-    alpha, sigma = schedule(t)
-
-    assert torch.allclose(alpha, torch.ones_like(t))
-    assert torch.allclose(sigma[[0, -1]], torch.tensor([1e-4, 1e4], dtype=torch.float64))
-    assert torch.all(sigma.diff() > 0)
-    assert torch.allclose(schedule.time(sigma), t, atol=1e-9)
-
-
-def test_logit_schedule_edge() -> None:
-    r"""Determines if the middle of the schedule is the geometric mean of its bounds, whatever the spread."""
-
-    for rho in (0.5, 1.0, 3.0):
-        _, sigma = LogitSchedule(sigma_min=1e-2, sigma_max=1e2, rho=rho)(torch.tensor(0.5))
-        assert torch.isclose(sigma, torch.tensor(1.0), atol=1e-6)
-
-
 def test_loss_denoiser_typical() -> None:
     r"""Determines if a denoiser returning its noisy input has a loss of about 1 + σ² at each noise level."""
 
     torch.manual_seed(0)
-    schedule = LogitSchedule(sigma_min=1e-3, sigma_max=1e3)
-    denoiser = KarrasDenoiser(backbone=Identity(), schedule=schedule)
+    schedule = VESchedule(sigma_min=1e-3, sigma_max=1e3)
+    denoiser = SimpleDenoiser(backbone=Identity(), schedule=schedule)
     x = torch.randn(64, 3, 16, 16)
     weights = torch.ones(3, 16, 16) / (3 * 16 * 16)
 
-    for sigma in (1e-3, 1e-1, 1.0):
-        t = schedule.time(torch.full((64,), sigma))
+    # Above σ = 0.01, the weight 1 + 1/σ² is not bounded
+    for sigma in (1e-1, 1.0, 1e1):
+        t = noise_time(schedule, torch.full((64,), sigma))
         loss = loss_denoiser(denoiser, x, weights, t)
         assert abs(loss.item() - (1 + sigma**2)) < 0.05 * (1 + sigma**2)
 
@@ -80,8 +59,8 @@ def test_loss_denoiser_typical() -> None:
 def test_loss_denoiser_edge() -> None:
     r"""Determines if pixels of zero weight, such as the land, never count in the loss."""
 
-    schedule = LogitSchedule()
-    denoiser = KarrasDenoiser(backbone=Identity(), schedule=schedule)
+    schedule = VESchedule()
+    denoiser = SimpleDenoiser(backbone=Identity(), schedule=schedule)
     weights = torch.zeros(3, 16, 16)
 
     assert loss_denoiser(denoiser, torch.randn(4, 3, 16, 16), weights).item() == 0.0
@@ -91,13 +70,13 @@ def test_loss_denoiser_clean_edge() -> None:
     r"""Determines if the weight of a denoiser predicting the clean state is bounded at the smallest noise levels."""
 
     torch.manual_seed(0)
-    schedule = LogitSchedule(sigma_min=1e-5, sigma_max=1e3)
+    schedule = VESchedule(sigma_min=1e-5, sigma_max=1e3)
     denoiser = SimpleDenoiser(backbone=Zero(), schedule=schedule)
     x = torch.randn(64, 3, 16, 16)
     weights = torch.ones(3, 16, 16) / (3 * 16 * 16)
 
     # A prediction of zero has an error of 1 per pixel, its weight 1 + 1/σ² being bounded at 1e4
-    loss = loss_denoiser(denoiser, x, weights, schedule.time(torch.full((64,), 1e-5)))
+    loss = loss_denoiser(denoiser, x, weights, torch.zeros(64))
 
     assert abs(loss.item() - 1e4) < 0.05 * 1e4
 
@@ -106,12 +85,12 @@ def test_loss_weighting_typical() -> None:
     r"""Determines if the learned weighting starts as the plain loss, then learns the log of the error."""
 
     torch.manual_seed(0)
-    schedule = LogitSchedule(sigma_min=1e-3, sigma_max=1e3)
-    denoiser = KarrasDenoiser(backbone=Identity(), schedule=schedule)
+    schedule = VESchedule(sigma_min=1e-3, sigma_max=1e3)
+    denoiser = SimpleDenoiser(backbone=Identity(), schedule=schedule)
     weighting = LossWeighting()
     x = torch.randn(64, 3, 16, 16)
     weights = torch.ones(3, 16, 16) / (3 * 16 * 16)
-    t = schedule.time(torch.full((64,), 1.0))
+    t = torch.full((64,), 0.5)
 
     # The noise is drawn inside the loss, so both losses start from the same seed
     torch.manual_seed(1)
@@ -144,8 +123,8 @@ def test_sample_time_typical() -> None:
     r"""Determines if the Laplace times have a log signal-to-noise ratio of median mu and the expected spread."""
 
     torch.manual_seed(0)
-    schedule = LogitSchedule(sigma_min=1e-5, sigma_max=1e5)
-    t = sample_time(schedule, 100_000, "laplace", mu=1.0, scale=2.0)
+    schedule = VESchedule(sigma_min=1e-5, sigma_max=1e5)
+    t = sample_time(schedule, 100_000, mu=1.0, scale=2.0)
     alpha, sigma = schedule(t.double())
     lambda_snr = -2 * torch.log(sigma / alpha)
 
@@ -156,16 +135,14 @@ def test_sample_time_typical() -> None:
 
 
 def test_sample_time_edge() -> None:
-    r"""Determines if the noise levels beyond the schedule fall on its bounds, and if uniform times stay in [0, 1]."""
+    r"""Determines if the noise levels beyond the schedule fall on its bounds."""
 
     torch.manual_seed(0)
-    schedule = LogitSchedule(sigma_min=1e-2, sigma_max=1e2)
-    laplace = sample_time(schedule, 10_000, "laplace", scale=20.0)
-    uniform = sample_time(schedule, 10_000)
+    schedule = VESchedule(sigma_min=1e-2, sigma_max=1e2)
+    t = sample_time(schedule, 10_000, scale=20.0)
 
-    assert laplace.min() >= 0 and laplace.max() <= 1
-    assert (laplace < 1e-3).any() and (laplace > 1 - 1e-3).any()
-    assert uniform.min() >= 0 and uniform.max() <= 1
+    assert t.min() >= 0 and t.max() <= 1
+    assert (t < 1e-3).any() and (t > 1 - 1e-3).any()
 
 
 def test_day_embedding_typical() -> None:
@@ -209,13 +186,12 @@ def test_backbone_output_float32() -> None:
 
 
 def test_noise_time_typical() -> None:
-    r"""Determines if the bisection finds the times of noise levels, for the schedules of azula and of the paper."""
+    r"""Determines if the bisection finds the times of noise levels, for two schedules of azula."""
 
     sigma = torch.tensor([1e-4, 1e-2, 1.0, 1e2], dtype=torch.float64)
     schedules = [
         VESchedule(sigma_min=1e-5, sigma_max=1e4),
         RectifiedSchedule(alpha_min=1e-4, sigma_min=1e-5),
-        LogitSchedule(1e-4, 1e4),
     ]
 
     for schedule in schedules:
@@ -232,75 +208,15 @@ def test_noise_time_edge() -> None:
     assert torch.isclose(t, torch.tensor(0.5, dtype=torch.float64))
 
 
-def test_load_matching_weights_typical() -> None:
-    r"""Determines if it loads the weights of the same shape and leaves the input projection of another size."""
-
-    source = torch.nn.ModuleDict({
-        "in_proj": torch.nn.Linear(8, 4),
-        "block": torch.nn.Linear(4, 4),
-    })
-    target = torch.nn.ModuleDict({
-        "in_proj": torch.nn.Linear(2, 4),
-        "block": torch.nn.Linear(4, 4),
-    })
-    in_proj = target["in_proj"].weight.clone()
-
-    skipped = load_matching_weights(target, source.state_dict())
-
-    assert skipped == ["in_proj.weight"]
-    assert torch.equal(target["block"].weight, source["block"].weight)
-    assert torch.equal(target["in_proj"].bias, source["in_proj"].bias)
-    assert torch.equal(target["in_proj"].weight, in_proj)
-
-
-def test_load_matching_weights_edge() -> None:
-    r"""Determines if a state of the same architecture leaves no weight at its initialization."""
-
-    source, target = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
-
-    assert load_matching_weights(target, source.state_dict()) == []
-    assert torch.equal(target.weight, source.weight)
-
-
-def test_load_matching_weights_prefixes() -> None:
-    r"""Determines if it renames the prefixes of the state, e.g. a ViT moved into the bottleneck of a U-Net."""
-
-    source = torch.nn.ModuleDict({"vit": torch.nn.Linear(4, 4)})
-    target = torch.nn.ModuleDict({
-        "unet": torch.nn.ModuleDict({"bottleneck": torch.nn.Linear(4, 4)})
-    })
-
-    skipped = load_matching_weights(target, source.state_dict(), {"vit.": "unet.bottleneck."})
-
-    assert skipped == []
-    assert torch.equal(target["unet"]["bottleneck"].weight, source["vit"].weight)
-
-
 @pytest.mark.integration
-def test_backbone_unet_typical() -> None:
-    r"""Determines if the U-ViT keeps the shape of the states and reuses the blocks of a plain ViT."""
+def test_backbone_typical() -> None:
+    r"""Determines if the U-ViT keeps the shape of the states and depends on the day of the year."""
 
-    config = {"hid_channels": 64, "hid_blocks": 2, "attention_heads": 4, "patch_size": 2}
-    vit = Backbone(mod_features=16, **config)
-    uvit = Backbone(mod_features=16, encoder_channels=[16, 32], encoder_blocks=1, **config)
-
-    skipped = load_matching_weights(uvit, vit.state_dict(), {"vit.": "unet.bottleneck."})
-    x_t = torch.randn(2, C, Y, X)
-    y = uvit(x_t, torch.zeros(2), torch.zeros(2, 2))
-
-    assert y.shape == x_t.shape
-    assert not any("bottleneck.blocks." in name for name in skipped)
-    assert torch.equal(
-        uvit.unet.bottleneck.blocks[0].ffn[0].weight, vit.vit.blocks[0].ffn[0].weight
-    )
-
-
-@pytest.mark.integration
-def test_backbone_date_channels_typical() -> None:
-    r"""Determines if the date in channels changes the output while the modulation only sees the noise level."""
-
+    torch.manual_seed(0)
     config = {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
-    backbone = Backbone(mod_features=64, head_channels=8, date_channels=True, **config)
+    backbone = Backbone(
+        mod_features=16, encoder_channels=[16], encoder_blocks=1, head_channels=8, **config
+    )
     x_t, c_time = torch.randn(1, C, Y, X), torch.zeros(1)
 
     # The zero initialization of the gates hides the inputs, which random gates reveal
@@ -311,22 +227,26 @@ def test_backbone_date_channels_typical() -> None:
     winter = backbone(x_t, c_time, torch.tensor([[0.0, 1.0]]))
     summer = backbone(x_t, c_time, torch.tensor([[0.0, -1.0]]))
 
-    assert backbone.embedding_date is None
     assert winter.shape == x_t.shape
     assert not torch.allclose(winter, summer)
 
 
 @pytest.mark.integration
-def test_backbone_token_channels_typical() -> None:
-    r"""Determines if a projection of the patches narrower than the blocks keeps the shape of the states."""
+def test_create_denoiser_edge() -> None:
+    r"""Determines if the configuration of an older checkpoint is read, and a removed option is refused."""
 
-    config = {"hid_channels": 64, "hid_blocks": 1, "attention_heads": 4, "patch_size": 2}
-    backbone = Backbone(
-        mod_features=16, encoder_channels=[16, 32], encoder_blocks=1, token_channels=24, **config
+    config = {
+        "mod_features": 16,
+        "encoder_channels": [16],
+        "encoder_blocks": 1,
+        "head_channels": 8,
+    }
+    config |= {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
+
+    denoiser = create_denoiser(
+        schedule="ve", preconditioning="clean", date_embedding="day", **config
     )
-    x_t = torch.randn(1, C, Y, X)
 
-    y = backbone(x_t, torch.zeros(1), torch.zeros(1, 2))
-
-    assert y.shape == x_t.shape
-    assert backbone.unet.bottleneck.in_proj[0].out_features == 24
+    assert isinstance(denoiser, SimpleDenoiser)
+    with pytest.raises(AssertionError):
+        create_denoiser(preconditioning="karras", **config)
