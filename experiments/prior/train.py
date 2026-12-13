@@ -252,7 +252,7 @@ def training(
 
     # The network only sees log(σ), so a checkpoint can be fine-tuned on the noise levels of another schedule
     if checkpoint_name is not None:
-        config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization")}
+        config |= {key: config_model[key] for key in ("schedule", "sigma_min", "sigma_max", "rho", "standardization") if key in config_model}
 
     # A checkpoint of another architecture gives the blocks of its ViT, the new layers being initialized
     architecture = ("patch_size", "encoder_channels", "date_channels", "mod_features", "hid_blocks", "encoder_blocks", "checkpointing")
@@ -312,6 +312,15 @@ def training(
             ema.load_state_dict(state["ema"])
             if weighting is not None and state.get("weighting") is not None:
                 weighting.load_state_dict(state["weighting"])
+    elif checkpoint_name is not None and weighting is not None:
+        # A fresh optimizer still starts from the weighting learned with the checkpoint, kept in the state of its run
+        candidates = [PATH_MODELS / checkpoint_name / "state.pt", PATH_MODELS / Path(checkpoint_name).parts[0] / "last" / "state.pt"]
+        path = next((p for p in candidates if p.exists()), None)
+        learned = None if path is None else load_state(path, device).get("weighting")
+        if learned is not None:
+            weighting.load_state_dict(learned)
+        if rank == 0:
+            print(f"Learned weighting {'loaded from ' + str(path) if learned is not None else 'not found, trained from zero'}", flush=True)
 
     if rank == 0:
         wandb.init(
@@ -508,10 +517,10 @@ def training(
 
             losses          = [reduce_mean(l.item(), device) if is_distributed else l.item() for l in losses]
 
-            # With dates, the third loader reads the training days, on which the average is measured as on the
-            # validation days, so that both losses are drawn from the same noise levels
+            # The third loader reads training days, on which the average is measured as on the validation days, so
+            # that both losses are drawn from the same noise levels
             loss_check = None
-            if dates is not None:
+            if dataloader_check is not None:
                 checks = torch.zeros(len(SIGMAS_VALIDATION), device=device)
                 with torch.no_grad(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                     torch.manual_seed(rank)

@@ -38,7 +38,7 @@ def get_dataloaders(
     seed: int = 0,
     **kwargs: Any,
 ) -> tuple[DataLoader | Iterator, DataLoader | Iterator, DataLoader | Iterator]:
-    r"""Build and return train, validation, and test dataloaders.
+    r"""Build and return the training, validation and check dataloaders.
 
     Arguments:
         batch_size         : Number of samples per batch (per GPU in distributed mode).
@@ -57,7 +57,7 @@ def get_dataloaders(
     Returns:
         train_loader : Training dataloader, or an infinite iterator.
         val_loader   : Validation dataloader, or an infinite iterator.
-        test_loader  : Test dataloader, or an infinite iterator.
+        check_loader : Dataloader of the training days of the check, or an infinite iterator.
     """
 
     if infinite is None:
@@ -77,6 +77,12 @@ def get_dataloaders(
     if samples_validation is not None:
         samples = min(samples_validation, len(datasets[1]))
         datasets[1] = Subset(datasets[1], get_fixed_indices(len(datasets[1]), samples))
+
+        # On the whole training split, the check reads as many fixed training days as the validation
+        if kwargs.get("dates") is None:
+            datasets[2] = Subset(
+                datasets[2], get_fixed_indices(len(datasets[2]), samples_validation)
+            )
 
     dataloaders = []
     for i, dataset in enumerate(datasets):

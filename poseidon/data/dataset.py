@@ -283,7 +283,7 @@ def get_datasets(
     dates_validation: tuple[str, str] | None = None,
     **kwargs,
 ) -> tuple[PoseidonDataset, PoseidonDataset, PoseidonDataset]:
-    r"""Create the training, validation and test datasets.
+    r"""Create the training, validation and check datasets.
 
     Arguments:
         dates            : First and last dates of a part of the training split used by all three datasets, to overfit it.
@@ -293,7 +293,7 @@ def get_datasets(
     Returns:
         train : Training dataset.
         val   : Validation dataset.
-        test  : Test dataset.
+        check : Training days on which the loss is measured as on the validation days.
     """
 
     # Security
@@ -306,4 +306,9 @@ def get_datasets(
             datasets[1] = PoseidonDataset("training", *dates_validation, **kwargs)
         return tuple(datasets)
 
-    return tuple(PoseidonDataset(split, **kwargs) for split in SPLITS)
+    # The test days are never read during the training, the third dataset holds training days for the check
+    return (
+        PoseidonDataset("training", **kwargs),
+        PoseidonDataset("validation", **kwargs),
+        PoseidonDataset("training", **kwargs),
+    )
