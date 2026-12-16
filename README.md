@@ -17,8 +17,8 @@ Coastal hypoxia (O2 < 63 [mmol/m^3]) threatens ocean health worldwide. Bottom ox
 
 The code lives in [poseidon](poseidon):
 
-- [data](poseidon/data): the northwestern shelf (128 × 256 × 32), its four ocean variables and the sea surface height, cleaned and standardized as in Neptune;
-- [model](poseidon/model): the denoiser, a ViT of [azula](https://github.com/probabilists/azula) with the preconditioning of EDM, given the sin/cos mesh;
+- [data](poseidon/data): the northwestern shelf (128 × 256 × 32), its four ocean variables and the sea surface height, with the land/sea mask of the paper, and the values outside their physical bounds as missing;
+- [model](poseidon/model): the denoiser, a U-ViT of [azula](https://github.com/probabilists/azula) predicting the clean state, with a convolutional head, and its start from the weights of a smaller one;
 - [observation](poseidon/observation): the idealized satellite observing the surface at the resolution of the Level-3 products;
 - [diagnostics](poseidon/diagnostics): generation from the prior and the posterior (MMPS), metrics with [albus](https://github.com/VikVador/albus), and figures.
 

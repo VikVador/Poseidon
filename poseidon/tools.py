@@ -181,6 +181,8 @@ def schedule_training(
     else:
         interpreter = f"torchrun --nnodes 1 --nproc-per-node {gpus_per_node} --standalone"
 
+    # The jobs import the modules of the submission, and not another installed copy
+    root = Path(modules[0].__file__).resolve().parents[1]
     freeze_modules(modules)
 
     train = job(
@@ -195,4 +197,14 @@ def schedule_training(
         partition=config_cluster["partition"],
     )
 
-    schedule(train, name=name, backend="slurm", interpreter=interpreter, export="ALL")
+    schedule(
+        train,
+        name=name,
+        backend="slurm",
+        interpreter=interpreter,
+        export="ALL",
+        env=[
+            f"export PYTHONPATH={root}",
+            "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+        ],
+    )

@@ -12,6 +12,7 @@ from poseidon.data.weights import get_coordinates
 from poseidon.diagnostics import NAMES
 from poseidon.diagnostics.figures import channel, depth_label, plot_maps, save
 from poseidon.diagnostics.generate import generate, load_denoiser
+from poseidon.tools import assert_repository
 
 # fmt: off
 #
@@ -83,6 +84,7 @@ if __name__ == "__main__":
     parser.add_argument("--year", type=int, default=2011, help="Year of the 4 dates, 2018 to 2020 for the validation split.")
 
     args   = parser.parse_args()
+    assert_repository(Path(__file__).resolve().parents[2])
     folder = Path(args.folder)
     fields = generate_maps(args.checkpoint, folder, args.members, args.steps, args.year)
 

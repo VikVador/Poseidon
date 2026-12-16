@@ -11,11 +11,14 @@ from poseidon.data import C, X, Y
 from poseidon.model import (
     Backbone,
     DayEmbedding,
+    Head,
     LossWeighting,
     create_denoiser,
     loss_denoiser,
     noise_time,
     sample_time,
+    upgrade_checkpoint,
+    warm_start,
 )
 
 
@@ -64,6 +67,22 @@ def test_loss_denoiser_edge() -> None:
     weights = torch.zeros(3, 16, 16)
 
     assert loss_denoiser(denoiser, torch.randn(4, 3, 16, 16), weights).item() == 0.0
+
+
+def test_loss_denoiser_nan() -> None:
+    r"""Determines if a value missing in one state leaves the loss finite and ignored in this state alone."""
+
+    schedule = VESchedule(sigma_min=1e-3, sigma_max=1e3)
+    denoiser = SimpleDenoiser(backbone=Zero(), schedule=schedule)
+    weights = torch.ones(1, 1, 4) / 4
+    x = torch.tensor([[[[1.0, 1.0, 1.0, 5.0]]], [[[1.0, 1.0, 1.0, 5.0]]]])
+    x[0, 0, 0, 3] = float("nan")
+
+    # At σ = 1 the weight is 2 and a prediction of zero gives 2 x² / 4 per pixel: 3 pixels of 1, then one of 5 as well
+    t = noise_time(schedule, torch.ones(2))
+    error = [loss_denoiser(denoiser, x[i : i + 1], weights, t[i : i + 1]).item() for i in (0, 1)]
+
+    assert error == pytest.approx([1.5, 14.0], rel=1e-3)
 
 
 def test_loss_denoiser_clean_edge() -> None:
@@ -176,7 +195,7 @@ def test_backbone_output_float32() -> None:
 
     config = {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
     backbone = Backbone(
-        mod_features=16, encoder_channels=[16], encoder_blocks=1, head_channels=8, **config
+        mod_features=16, encoder_channels=[16], encoder_blocks=[1], head_channels=8, **config
     )
 
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
@@ -215,7 +234,7 @@ def test_backbone_typical() -> None:
     torch.manual_seed(0)
     config = {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
     backbone = Backbone(
-        mod_features=16, encoder_channels=[16], encoder_blocks=1, head_channels=8, **config
+        mod_features=16, encoder_channels=[16], encoder_blocks=[1], head_channels=8, **config
     )
     x_t, c_time = torch.randn(1, C, Y, X), torch.zeros(1)
 
@@ -238,7 +257,7 @@ def test_create_denoiser_edge() -> None:
     config = {
         "mod_features": 16,
         "encoder_channels": [16],
-        "encoder_blocks": 1,
+        "encoder_blocks": [1],
         "head_channels": 8,
     }
     config |= {"hid_channels": 32, "hid_blocks": 1, "attention_heads": 4, "patch_size": 4}
@@ -250,3 +269,102 @@ def test_create_denoiser_edge() -> None:
     assert isinstance(denoiser, SimpleDenoiser)
     with pytest.raises(AssertionError):
         create_denoiser(preconditioning="karras", **config)
+
+
+# fmt: off
+#
+# Widths of a small denoiser and of a larger one of the same family
+COMMON = {"mod_features": 16, "hid_channels": 32, "attention_heads": 4, "patch_size": 4, "rope": True, "head_channels": 8}
+SMALL  = COMMON | {"hid_blocks": 1, "head_blocks": 4, "head_kernel_size": 3, "encoder_channels": [16, 8],  "encoder_blocks": [1, 1]}
+LARGE  = COMMON | {"hid_blocks": 3, "head_blocks": 2, "head_kernel_size": 7, "encoder_channels": [16, 32], "encoder_blocks": [2, 1]}
+# fmt: on
+
+
+def create_trained(monkeypatch: pytest.MonkeyPatch, config: dict) -> SimpleDenoiser:
+    r"""Create a small denoiser whose weights are all random, as after a training, without the mesh on disk."""
+
+    monkeypatch.setattr("poseidon.model.denoiser.get_weights_mesh", lambda: torch.rand(4, 32, 64))
+    denoiser = create_denoiser(**config)
+    with torch.no_grad():
+        for p in denoiser.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+
+    return denoiser
+
+
+def test_head_edge() -> None:
+    r"""Determines if a head of 2 blocks of 7×7 kernels sees 29 pixels, its blocks starting as the identity."""
+
+    torch.manual_seed(0)
+    head = Head(2, 1, mod_features=4, channels=4, blocks=2, kernel_size=7)
+    for block in head.blocks:
+        torch.nn.init.ones_(block.ada_zero[0].bias)
+
+    x = torch.zeros(1, 2, 41, 41, requires_grad=True)
+    head.out_norm = torch.nn.Identity()
+    for block in head.blocks:
+        block.norm = torch.nn.Identity()
+    head(x, torch.randn(1, 4))[0, 0, 20, 20].backward()
+    rows = torch.nonzero(x.grad.abs().sum((0, 1, 3))).flatten()
+
+    assert rows.min() == 20 - 14 and rows.max() == 20 + 14
+
+
+def test_upgrade_checkpoint_typical(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if the weights of the first checkpoints, with a U-Net as head, load under their current names."""
+
+    denoiser = create_trained(monkeypatch, SMALL)
+    side = {"0": "descent.0.0", "1": "descent.0.1", "2": "ascent.0.0", "3": "ascent.0.1"}
+    state = {}
+    for name, value in denoiser.state_dict().items():
+        parts = name.split(".")
+        if parts[1:3] == ["head", "blocks"]:
+            name = ".".join(["backbone", "head", side[parts[3]], *parts[4:]])
+        state[name] = value
+    config = {k: v for k, v in SMALL.items() if k != "head_kernel_size"}
+
+    new_config, new_state = upgrade_checkpoint(
+        config | {"head_blocks": 2, "encoder_blocks": 1}, state
+    )
+
+    assert new_config == SMALL
+    assert all(torch.equal(v, new_state[k]) for k, v in denoiser.state_dict().items())
+
+
+def test_warm_start_typical(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if the U-ViT of the larger denoiser gives the output of the smaller one."""
+
+    torch.manual_seed(0)
+    small = create_trained(monkeypatch, SMALL)
+    large = create_denoiser(**LARGE)
+    large.backbone.mesh.copy_(small.backbone.mesh)
+    copied = warm_start(large, small.state_dict())
+    x, mod = torch.randn(2, C, 32, 64), torch.randn(2, 16)
+    cond = small.backbone.mesh.expand(2, -1, -1, -1)
+    a, b = (d.backbone.unet(x, mod, cond=cond) for d in (small, large))
+
+    assert 0 < copied < sum(p.numel() for p in small.parameters())
+    assert torch.allclose(a, b, atol=1e-3 * a.abs().max().item())
+
+
+def test_warm_start_edge(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if every weight of the larger denoiser learns after a few updates, none staying stuck at 0."""
+
+    torch.manual_seed(0)
+    small = create_trained(monkeypatch, SMALL)
+    large = create_denoiser(**LARGE)
+    warm_start(large, small.state_dict())
+    start = {name: p.detach().clone() for name, p in large.named_parameters()}
+
+    optimizer = torch.optim.Adam(large.parameters(), lr=1e-3)
+    x, weights = torch.randn(2, C, 32, 64), torch.ones(C, 32, 64) / (C * 32 * 64)
+    for _ in range(5):
+        optimizer.zero_grad()
+        loss_denoiser(
+            large, x, weights, torch.full((2,), 0.6), date=torch.tensor([[0.0, 1.0]] * 2)
+        ).backward()
+        optimizer.step()
+
+    for name, p in large.named_parameters():
+        moved = (p.detach() != start[name]).flatten(1) if p.ndim > 1 else p != start[name]
+        assert moved.any(-1).all(), f"{name} has outputs that never learn"

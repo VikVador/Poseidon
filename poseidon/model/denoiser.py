@@ -2,6 +2,7 @@ r"""Denoiser of the states, an azula U-ViT predicting the clean state."""
 
 __all__ = [
     "Backbone",
+    "Head",
     "DayEmbedding",
     "LossWeighting",
     "create_denoiser",
@@ -16,8 +17,8 @@ import torch
 import torch.nn as nn
 
 from azula.denoise import Denoiser, SimpleDenoiser
-from azula.nn.layers import SineEncoding
-from azula.nn.unet import UNet
+from azula.nn.layers import RMSNorm, SineEncoding
+from azula.nn.unet import UNet, UNetBlock
 from azula.nn.vit import ViT
 from azula.noise import Schedule, VESchedule
 from collections.abc import Sequence
@@ -146,6 +147,61 @@ class LossWeighting(nn.Module):
             return self.linear(self.encoding(log_sigma.float())).squeeze(-1)
 
 
+class Head(nn.Module):
+    r"""Creates a stack of modulated residual convolutions at full resolution, with the layers of the azula U-Net.
+
+    Arguments:
+        in_channels  : Number of input channels C_i.
+        out_channels : Number of output channels C_o.
+        mod_features : Number of modulating features D.
+        channels     : Number of channels of the blocks.
+        blocks       : Number of residual blocks, of two convolutions each.
+        kernel_size  : Kernel size of the convolutions of the blocks.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        mod_features: int,
+        channels: int,
+        blocks: int,
+        kernel_size: int,
+    ) -> None:
+        super().__init__()
+
+        # The first convolution sees the small noise as differences between neighbouring pixels, and the last
+        # one gives back the state, both in float32
+        self.in_proj = Float32Conv2d(in_channels, channels, 3, padding=1)
+        self.blocks = nn.ModuleList([
+            UNetBlock(channels, mod_features, kernel_size=kernel_size, padding=kernel_size // 2)
+            for _ in range(blocks)
+        ])
+        self.out_norm = RMSNorm(dim=-3)
+        self.out_ada_zero = nn.Sequential(nn.Linear(mod_features, 2 * channels))
+        self.out_ada_zero[0].weight.data.mul_(1e-2)
+        self.out_ada_zero[0].bias.data.zero_()
+        self.out_proj = Float32Conv2d(channels, out_channels, 3, padding=1)
+
+    def forward(self, x: Tensor, mod: Tensor) -> Tensor:
+        r"""Apply the convolutions.
+
+        Arguments:
+            x   : Inputs (B, C_i, Y, X).
+            mod : Modulation (B, D).
+
+        Returns:
+            y : Outputs (B, C_o, Y, X).
+        """
+
+        x = self.in_proj(x)
+        for block in self.blocks:
+            x = block(x, mod)
+        scale, shift = self.out_ada_zero(mod)[..., None, None].chunk(2, dim=-3)
+
+        return self.out_proj((scale + 1) * self.out_norm(x) + shift)
+
+
 class Backbone(nn.Module):
     r"""Creates the network of the denoiser, a U-ViT modulated by the noise level and the day, given the sin/cos mesh.
 
@@ -157,6 +213,7 @@ class Backbone(nn.Module):
         mod_features     : Number of features D of the embeddings of the noise level and of the day.
         head_channels    : Number of channels of the convolutional head.
         head_blocks      : Number of residual blocks of the convolutional head.
+        head_kernel_size : Kernel size of the residual blocks of the convolutional head.
         encoder_channels : Number of channels of each level of the U-Net around the ViT.
         encoder_blocks   : Number of residual blocks of each level of the U-Net.
         config_vit       : Keyword arguments of the azula ViT (hid_channels, hid_blocks, patch_size, ...).
@@ -167,15 +224,18 @@ class Backbone(nn.Module):
         mod_features: int = 256,
         head_channels: int = 256,
         head_blocks: int = 2,
-        encoder_channels: Sequence[int] = (256, 64),
-        encoder_blocks: int = 3,
+        head_kernel_size: int = 7,
+        encoder_channels: Sequence[int] = (256, 256),
+        encoder_blocks: Sequence[int] = (5, 3),
         **config_vit: Any,
     ) -> None:
         super().__init__()
 
         # Security
         assert head_channels > 0, f"ERROR - head_channels must be positive, got {head_channels}."
-        assert len(encoder_channels) > 0, "ERROR - encoder_channels must give at least one level."
+        assert len(encoder_channels) == len(encoder_blocks) > 0, (
+            f"ERROR - One number of blocks per level, got {encoder_channels} and {encoder_blocks}."
+        )
 
         # The mesh is rebuilt at loading (not saved)
         self.register_buffer("mesh", get_weights_mesh(), persistent=False)
@@ -196,7 +256,7 @@ class Backbone(nn.Module):
             cond_channels=len(self.mesh),
             mod_features=mod_features,
             hid_channels=list(encoder_channels),
-            hid_blocks=[encoder_blocks] * len(encoder_channels),
+            hid_blocks=list(encoder_blocks),
             spatial=2,
         )
 
@@ -218,21 +278,15 @@ class Backbone(nn.Module):
         self.unet.in_proj = float32_conv(self.unet.in_proj)
         self.unet.out_proj = float32_conv(self.unet.out_proj)
 
-        # A single level U-Net is a stack of modulated residual convolutions, given the noisy states and the U-ViT output
-        self.head = UNet(
-            in_channels=2 * C,
+        # The head is given the noisy states, the output of the U-ViT and the mesh
+        self.head = Head(
+            in_channels=2 * C + len(self.mesh),
             out_channels=C,
-            cond_channels=len(self.mesh),
             mod_features=mod_features,
-            hid_channels=[head_channels],
-            hid_blocks=[head_blocks],
-            spatial=2,
+            channels=head_channels,
+            blocks=head_blocks,
+            kernel_size=head_kernel_size,
         )
-
-        # The first convolution sees the small noise as differences between neighbouring pixels, and the last
-        # one gives back the state, both in float32
-        self.head.in_proj = float32_conv(self.head.in_proj)
-        self.head.out_proj = float32_conv(self.head.out_proj)
 
     def forward(self, x_t: Tensor, c_time: Tensor, date: Tensor) -> Tensor:
         r"""Predict the preconditioned output of the denoiser.
@@ -250,7 +304,7 @@ class Backbone(nn.Module):
         mod = self.embedding(c_time) + self.embedding_date(date.to(x_t))
         y = self.unet(x_t, mod, cond=cond)
 
-        return y + self.head(torch.cat([x_t, y], dim=1), mod, cond=cond)
+        return y + self.head(torch.cat([x_t, y, cond], dim=1), mod)
 
 
 def create_denoiser(
@@ -360,7 +414,7 @@ def errors_denoiser(
 
     Arguments:
         denoiser : Denoiser of the states.
-        x        : Clean standardized states (B, C, Y, X), 0 on land.
+        x        : Clean standardized states (B, C, Y, X), NaN on land and outside the physical bounds.
         weights  : Weights of each pixel (C, Y, X), 0 on land and summing to 1.
         t        : Times (B,), uniform in [0, 1] if None.
         kwargs   : Conditioning of the denoiser, e.g. the date.
@@ -372,6 +426,10 @@ def errors_denoiser(
 
     if t is None:
         t = torch.rand(len(x), device=x.device)
+
+    # A value outside the physical bounds that day is treated as the land, 0 in the state and ignored by the loss
+    weights = weights * ~torch.isnan(x)
+    x = x.nan_to_num(0.0)
 
     alpha_t, sigma_t = denoiser.schedule(t)
     alpha_t, sigma_t = alpha_t[:, None, None, None], sigma_t[:, None, None, None]
@@ -401,7 +459,7 @@ def loss_denoiser(
 
     Arguments:
         denoiser  : Denoiser of the states.
-        x         : Clean standardized states (B, C, Y, X), 0 on land.
+        x         : Clean standardized states (B, C, Y, X), NaN on land and outside the physical bounds.
         weights   : Weights of each pixel (C, Y, X), 0 on land and summing to 1.
         t         : Times (B,), uniform in [0, 1] if None.
         weighting : Learned log-variance u(σ) of the error, which divides it (EDM2), None for the plain EDM loss.

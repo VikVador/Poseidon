@@ -37,7 +37,7 @@ from poseidon.diagnostics.metrics import (
     load_mixed_layer,
 )
 from poseidon.observation import OBSERVATIONS, SatelliteObservation
-from poseidon.tools import freeze_modules, load_configuration
+from poseidon.tools import assert_repository, freeze_modules, load_configuration
 
 # fmt: off
 #
@@ -233,6 +233,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", "-b", type=str, default="slurm", choices=["slurm", "async"], help="Computation backend.")
 
     args    = parser.parse_args()
+    assert_repository(Path(__file__).resolve().parents[2])
     config  = load_configuration(args.config)[0]
     cluster = config["Cluster"]
     days    = get_days(config["Evaluation"])

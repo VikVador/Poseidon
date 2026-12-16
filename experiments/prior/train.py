@@ -12,12 +12,11 @@ import torch
 import torch.distributed as dist
 import wandb
 
-from omegaconf import OmegaConf
 from pathlib import Path
 from shaggy.distributed import reduce_mean, setup_distributed
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
-from shaggy.tools import load_config, load_weights, save
+from shaggy.tools import load_weights, save
 from shaggy.training import has_stagnated, load_state, save_state
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -32,12 +31,15 @@ from poseidon.model import (
     LossWeighting,
     create_denoiser,
     errors_denoiser,
+    load_checkpoint,
     noise_time,
     sample_time,
+    warm_start,
     weighted_loss,
 )
 from poseidon.optimization import PowerEMA, warmup_inverse_sqrt
 from poseidon.tools import (
+    assert_repository,
     generate_run_name,
     get_wandb_hyperparameters,
     load_configuration,
@@ -49,6 +51,9 @@ from poseidon.training import get_run_id, stale_copies, submit_resume
 #
 # Noise levels at which the validation loss is measured
 SIGMAS_VALIDATION = [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2]
+
+# Noise levels at which the learned weighting is logged, 4 per decade
+SIGMAS_WEIGHTING = [10 ** (k / 4) for k in range(-20, 13)]
 
 
 def copy_days(cache: str | None, local_rank: int, is_distributed: bool) -> Path:
@@ -136,7 +141,7 @@ class LossModule(torch.nn.Module):
         r"""Compute the denoising loss.
 
         Arguments:
-            x       : Clean standardized states (B, C, Y, X).
+            x       : Clean standardized states (B, C, Y, X), NaN on land and outside the physical bounds.
             weights : Weight of each pixel in the loss (C, Y, X).
             t       : Times of the noise levels (B,).
             date    : Sin/cos of the progress of the year of the states (B, 2).
@@ -162,7 +167,8 @@ def training(
     r"""Launch the training of the diffusion prior.
 
     Arguments:
-        config_state    : Saving option, checkpoint to resume from and whether its optimizer state is resumed too.
+        config_state    : Saving option, checkpoint to resume from, whether its optimizer state is resumed too, and
+                          whether config_model is used, a larger model started from the weights of the checkpoint.
         config_training : Batch sizes, optimizer steps, learning rate, noise levels, EMA, validation and stopping.
         config_model    : Noise levels and architecture of the denoiser.
         config_wandb    : Weights & Biases entity, project and mode.
@@ -180,6 +186,7 @@ def training(
         saving,
         checkpoint_name,
         resume_optimizer,
+        resize,
         steps_update,
         steps_logging,
         steps_validation,
@@ -207,6 +214,7 @@ def training(
         config_state["saving"],
         config_state["checkpoint_name"],
         config_state["resume_optimizer"],
+        config_state["resize"],
         config_training["steps_update"],
         config_training["steps_logging"],
         config_training["steps_validation"],
@@ -234,13 +242,21 @@ def training(
 
     # Security
     samples_per_step = batch_size_per_gpu * world_size
+    assert not (resize and (checkpoint_name is None or resume_optimizer)), "ERROR - resize needs a checkpoint_name, without its optimizer."
     assert samples_validation % samples_per_step == 0, f"ERROR - samples_validation counts the days of all the GPUs, it must be a multiple of {samples_per_step}, got {samples_validation}."
 
     # The denoiser is built from scratch or from the configuration of a checkpoint
-    config = config_model if checkpoint_name is None else OmegaConf.to_container(load_config(PATH_MODELS / checkpoint_name))
-    model  = create_denoiser(**config).to(device)
+    config = config_model
     if checkpoint_name is not None:
-        model = load_weights(model, PATH_MODELS / checkpoint_name, device=str(device)).train()
+        config_checkpoint, weights_checkpoint = load_checkpoint(PATH_MODELS / checkpoint_name)
+        config = config_model if resize else config_checkpoint
+    model = create_denoiser(**config).to(device)
+    if checkpoint_name is not None and resize:
+        copied = warm_start(model, weights_checkpoint)
+        if rank == 0:
+            print(f"Started from {checkpoint_name}: {copied / 1e6:.1f} M of {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M values copied", flush=True)
+    elif checkpoint_name is not None:
+        model.load_state_dict(weights_checkpoint)
 
     # The validation uses the weights of the training, so that both losses measure the same thing
     weights = get_weights_loss(config_training["loss_weighting"], device=device)
@@ -258,10 +274,11 @@ def training(
     weighting = LossWeighting().to(device)
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
+    # (its state is read on the CPU, since the GPU has no room for a second copy of the averages and of the optimizer)
     state_path = run_path / "last" / "state.pt"
     state      = None
     if state_path.exists():
-        state = load_state(state_path, device)
+        state = load_state(state_path, "cpu")
         model = load_weights(model, run_path / "last", device=str(device)).train()
         ema.load_state_dict(state["ema"])
         weighting.load_state_dict(state["weighting"])
@@ -270,7 +287,7 @@ def training(
     elif checkpoint_name is not None and resume_optimizer:
         state_path_resumed = PATH_MODELS / checkpoint_name / "state.pt"
         assert state_path_resumed.exists(), f"ERROR - No optimizer state in {checkpoint_name}, use its last/ folder or resume_optimizer: false."
-        state = load_state(state_path_resumed, device)
+        state = load_state(state_path_resumed, "cpu")
 
         # Continuing a run also continues its average and its weighting
         ema.load_state_dict(state["ema"])
@@ -279,7 +296,7 @@ def training(
         # A fresh optimizer still starts from the weighting learned with the checkpoint, kept in the state of its run
         candidates = [PATH_MODELS / checkpoint_name / "state.pt", PATH_MODELS / Path(checkpoint_name).parts[0] / "last" / "state.pt"]
         path = next((p for p in candidates if p.exists()), None)
-        learned = None if path is None else load_state(path, device).get("weighting")
+        learned = None if path is None else load_state(path, "cpu").get("weighting")
         if learned is not None:
             weighting.load_state_dict(learned)
         if rank == 0:
@@ -329,6 +346,7 @@ def training(
         dates              = dates,
         dates_validation   = config_training.get("dates_validation"),
         standardization    = model.standardization,
+        fill_with_nans     = True,
     )
 
     # The network is compiled at its first batch, except with patches of 1, whose compiled attention crashes
@@ -375,6 +393,7 @@ def training(
     samples_seen             = 0   if state is None else state["samples_seen"]
     losses_validation        = []  if state is None else state["losses_validation"]
     loss_validation_best     = float("inf") if state is None else state["loss_validation_best"]
+    del state
     times_validation         = noise_time(model.schedule, torch.tensor(SIGMAS_VALIDATION, device=device))
 
     # Waiting for processes to be ready
@@ -484,8 +503,8 @@ def training(
             if rank == 0:
                 # The learned log-variance of the error shows which noise levels the network still learns
                 with torch.no_grad():
-                    u = weighting(torch.log(torch.tensor(SIGMAS_VALIDATION, device=device))).tolist()
-                weighting_logs = {f"Weighting/u (σ={s:.0e})": v for s, v in zip(SIGMAS_VALIDATION, u, strict=True)}
+                    u = weighting(torch.log(torch.tensor(SIGMAS_WEIGHTING, device=device))).tolist()
+                weighting_logs = {f"Weighting/u (σ={s:.2e})": v for s, v in zip(SIGMAS_WEIGHTING, u, strict=True)}
 
                 # A job can stop during a validation, after logging the training loss of this same update
                 if optimizer_step >= update_logged:
@@ -558,6 +577,7 @@ if __name__ == "__main__":
     )
 
     args    = parser.parse_args()
+    assert_repository(Path(__file__).resolve().parents[2])
     configs = load_configuration(args.config)
 
     def train(i: int = 0) -> None:

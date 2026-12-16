@@ -7,6 +7,7 @@ import wandb
 
 from albus.metrics import power_spectrum
 from dawgz import job, schedule
+from pathlib import Path
 
 import poseidon
 
@@ -25,7 +26,7 @@ from poseidon.diagnostics.figures import (
 )
 from poseidon.diagnostics.generate import generate, load_denoiser
 from poseidon.diagnostics.metrics import wasserstein
-from poseidon.tools import freeze_modules, load_configuration
+from poseidon.tools import assert_repository, freeze_modules, load_configuration
 
 # Variables whose panels each get their own colour scale, so that their structures stand out
 PER_PANEL = ("DOX", "votemper")
@@ -138,6 +139,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", "-b", type=str, default="slurm", choices=["slurm", "async"], help="Computation backend.")
 
     args   = parser.parse_args()
+    assert_repository(Path(__file__).resolve().parents[2])
     config = load_configuration(args.config)[0]
 
     @job(**config["Cluster"])
