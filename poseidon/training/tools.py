@@ -24,3 +24,12 @@ def load_configuration(path: Path) -> List[Dict[str, Any]]:
 
     # Generate combinations
     return generate_combinations(config)
+
+
+def assert_repository(root: Path) -> None:
+    r"""Asserts that Python imports poseidon from this repository, and not from another installed copy."""
+    import poseidon
+
+    path = Path(poseidon.__file__).resolve()
+    if not path.is_relative_to(Path(root).resolve()):
+        raise ImportError(f"ERROR - poseidon comes from {path}, set PYTHONPATH={root}.")

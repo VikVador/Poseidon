@@ -3,11 +3,14 @@ r"""Launch the ensembles of an experiment: one job per date."""
 import argparse
 
 from dawgz import job, schedule
+from pathlib import Path
 
 # isort: split
 from poseidon.config import PATH_RESULTS
 from poseidon.diagnostics.ensemble import list_dates, run_ensemble
-from poseidon.training.tools import load_configuration
+from poseidon.training.tools import assert_repository, load_configuration
+
+ROOT = Path(__file__).resolve().parents[2]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Launch the ensembles of an experiment, one job per date.")
@@ -16,6 +19,7 @@ if __name__ == "__main__":
     parser.add_argument("--dry", action="store_true", help="Only print the number of jobs to launch.")
     parser.add_argument("--backend", "-b", type=str, default="slurm", choices=["slurm", "async"])
     args = parser.parse_args()
+    assert_repository(ROOT)
 
     for config in load_configuration(args.config):
         experiment, cluster = config["Experiment"], config["Cluster"]
@@ -29,6 +33,13 @@ if __name__ == "__main__":
 
         @job(array=len(dates), name=experiment["name"], **cluster)
         def generating(i: int, dates: list = dates, experiment: dict = experiment) -> None:
+            assert_repository(ROOT)
             run_ensemble(date=dates[i], **experiment)
 
-        schedule(generating, name=f"POS-{experiment['name']}", backend=args.backend, export="ALL")
+        schedule(
+            generating,
+            name=f"POS-{experiment['name']}",
+            backend=args.backend,
+            export="ALL",
+            env=[f"export PYTHONPATH={ROOT}"],
+        )
