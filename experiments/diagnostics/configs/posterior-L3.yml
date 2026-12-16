@@ -1,0 +1,25 @@
+# ====================================
+#           P O S E I D O N
+# ====================================
+#
+# ===== Ensemble =====
+#
+Experiment:
+  "name"         : ["posterior-L3"]
+  "observations" : ["L3"]
+  "members"      : [64]
+  "batch_size"   : [8]
+  "iterations"   : [1]
+  "whiten"       : [false]
+  "kept_dates"   : [[]]
+
+# ===== One job per date =====
+#
+Cluster:
+  "account"        : ["bsmfc"]
+  "partition"      : ["gpu"]
+  "gpus"           : [1]
+  "cpus"           : [4]
+  "ram"            : ["32GB"]
+  "time"           : ["01:00:00"]
+  "array_throttle" : [48]
