@@ -33,8 +33,9 @@ SATELLITE_BOUNDS = {"CHL": (0, 100), "vosaline": (0, 39.9), "votemper": (-2, 35)
 # The files hold mmol/m³, Copernicus and the simulation mg/m³ (molar mass of chlorophyll-a [g/mol])
 CHL_MOLAR_MASS = 893.5
 
-# Mean satellite height above the geoid minus mean height of the simulation, over 1998-2017 [m]
-SSH_REFERENCE = 0.227
+# Mean satellite height above the geoid minus mean height of the simulation, for each month of 1998-2017 [m]
+# (see scripts/compute_sea_level_reference.py)
+SSH_REFERENCE = (0.232, 0.201, 0.180, 0.169, 0.182, 0.207, 0.228, 0.255, 0.264, 0.275, 0.268, 0.262)
 
 # Distance between two measurements of an altimeter [km]
 ALTIMETER_SPACING = 7.0
@@ -93,7 +94,7 @@ def load_satellite(date: str, variable: str, level: str) -> Dict[str, Union[str,
     if variable == "CHL":
         values = values * CHL_MOLAR_MASS
     if variable == "ssh":
-        values = values - SSH_REFERENCE
+        values = values - SSH_REFERENCE[int(date[5:7]) - 1]
 
     low, high = SATELLITE_BOUNDS[variable]
     keep = (values >= low) & (values <= high)
