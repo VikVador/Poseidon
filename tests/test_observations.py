@@ -65,7 +65,7 @@ def test_load_satellite_tracks(tmp_path, monkeypatch):
     points = {"latitude": [44.0, 44.1, 44.2], "longitude": [30.0, 30.1, 30.2], "adt": [0.1, 0.5, 0.6]}
     ds = xr.Dataset({name: ("time", np.float32(v)) for name, v in points.items()}, {"time": time})
     set_product(monkeypatch, tmp_path / "ssh.zarr", "ssh", "L3", ds)
-    monkeypatch.setattr(observations, "SSH_REFERENCE", 0.4)
+    monkeypatch.setattr(observations, "SSH_REFERENCE", [0.4] + 11 * [1.0])
 
     y = load_satellite("2019-01-02", "ssh", "L3")
 
