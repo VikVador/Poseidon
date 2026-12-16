@@ -203,8 +203,5 @@ def schedule_training(
         backend="slurm",
         interpreter=interpreter,
         export="ALL",
-        env=[
-            f"export PYTHONPATH={root}",
-            "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
-        ],
+        env=[f"export PYTHONPATH={root}"],
     )
