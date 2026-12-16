@@ -83,7 +83,8 @@ class ObservationOperator(nn.Module):
 
     Arguments:
         observations: One entry per product, with its 'variable' (key of CHANNELS), its 'lat', 'lon' and 'values' (M),
-            in physical units, its pixel 'size' [°], its 'bias' and its 'sigma' in physical units.
+            in physical units, its pixel 'size' [°], its 'bias' and its 'sigma' in physical units. With 'centered', only
+            the differences between its observations are used, their mean being removed from both y and Ax.
         whiten: Whether to divide A and y by the standard deviation of the noise, so that cov_y = 1. The posterior is
             the same, but a solver with few iterations then weighs the variables by their noise.
     """
@@ -94,6 +95,7 @@ class ObservationOperator(nn.Module):
         mask, (mean, std) = load_mask().numpy(), load_statistics()
         _, Y, X = mask.shape
         rows, cells, weights, y, cov_y, self.kept, start = [], [], [], [], [], [], 0
+        self.centered = [obs.get("centered", False) for obs in observations]
 
         for obs in observations:
             channel = CHANNELS[obs["variable"]]
@@ -107,6 +109,8 @@ class ObservationOperator(nn.Module):
             if whiten:
                 weights[-1], y[-1] = (v / (obs["sigma"] / sigma) for v in (weights[-1], y[-1]))
                 cov_y[-1] = np.ones_like(cov_y[-1])
+            if obs.get("centered", False) and keep.any():
+                y[-1] = y[-1] - y[-1].mean()
             self.kept.append(keep)
             start += int(keep.sum())
 
@@ -130,7 +134,11 @@ class ObservationOperator(nn.Module):
             y: (B, M).
         """
         y = torch.zeros(x.shape[0], self.size, dtype=x.dtype, device=x.device)
-        return y.index_add(1, self.row, x[:, self.cell] * self.weight.to(x.dtype))
+        y = y.index_add(1, self.row, x[:, self.cell] * self.weight.to(x.dtype))
+        if not any(self.centered):
+            return y
+        parts = zip(y.split(self.sizes, dim=1), self.centered)
+        return torch.cat([p - p.mean(dim=1, keepdim=True) if c and p.shape[1] else p for p, c in parts], dim=1)
 
     def misfit(self, x: Tensor) -> Tensor:
         r"""Computes the mean squared distance of states to the observations, in units of the noise, for each product.

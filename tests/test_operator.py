@@ -70,6 +70,23 @@ def test_operator_linear(domain, whiten):
     assert torch.isclose((grad * x).sum(), (v * operator(x)).sum(), rtol=1e-4)
 
 
+@pytest.mark.parametrize("whiten", [False, True])
+def test_operator_centered(domain, whiten):
+    r"""Determines if the mean level of a centered product has no effect, and if the other products keep theirs."""
+    grid, mask, _ = domain
+    products = [make_product(grid, 0.05, variable="ssh", centered=True), make_product(grid, 0.05)]
+    operator = ObservationOperator(products, whiten)
+    shifted = ObservationOperator([{**products[0], "values": products[0]["values"] + 0.2}, products[1]], whiten)
+    assert torch.allclose(operator.y, shifted.y, atol=1e-4)
+
+    x = torch.randn(2, mask.numel(), requires_grad=True)
+    ssh, temperature = (operator(x + 1) - operator(x)).split(operator.sizes, dim=1)
+    assert torch.allclose(ssh, torch.zeros_like(ssh), atol=1e-5) and (temperature > 0.5).all()
+    v = torch.randn(2, operator.size)
+    (grad,) = torch.autograd.grad(operator(x), x, v)
+    assert torch.isclose((grad * x).sum(), (v * operator(x)).sum(), rtol=1e-4)
+
+
 def test_draw_observations(domain):
     r"""Determines if idealized observations have the bias and the noise of their product."""
     _, mask, (mean, std) = domain

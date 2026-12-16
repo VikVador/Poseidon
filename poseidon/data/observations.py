@@ -72,7 +72,8 @@ def load_satellite(date: str, variable: str, level: str) -> Dict[str, Union[str,
 
     Returns:
         The `variable`, the positions `lat`, `lon` [°] and the `values` of the N observations (empty when there is none
-        that day), the `size` of a pixel [°], the `bias` and the standard deviation `sigma` of the observations.
+        that day), the `size` of a pixel [°], the `bias` and the standard deviation `sigma` of the observations, and
+        whether they are `centered`.
     """
     ds = open_satellite(PATH_OBSERVATIONS_SATELLITE["shelf"][PRODUCTS[variable]][level])
     index = np.flatnonzero(ds.time.values.astype("datetime64[D]") == np.datetime64(date))
@@ -113,6 +114,8 @@ def load_satellite(date: str, variable: str, level: str) -> Dict[str, Union[str,
         "size": size,
         "bias": bias,
         "sigma": sigma,
+        # The mean level of the basin varies by several centimetres from day to day, which the simulation does not follow
+        "centered": variable == "ssh",
     }
 
 

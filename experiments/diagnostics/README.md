@@ -20,6 +20,21 @@ Launching again only computes the dates that have no `summary.npz`.
 | `posterior-L3` | real satellite products, with their gaps | days of 2018-2022 with an in situ profile | 64 |
 | `posterior-L4` | real satellite products, without gaps | days of 2018-2022 with an in situ profile | 64 |
 
+The solver of the posteriors makes 2 iterations on observations divided by their noise (`iterations`, `whiten`). The mean of
+the real sea surface height is removed from the observations and from the states of the model (`centered`): the mean level
+of the basin varies from day to day in the satellite, up to 18 cm away from the simulation.
+
+One job needs 1 GPU (21.5 GB), 4 CPUs and 6.4 GB of memory: about 18 min for the prior, 72 min for `y` and `ystar` and 36 min
+for `L3` and `L4`.
+
+## From the results to the figures
+
+```bash
+export PYTHONPATH=<this repository>
+python gather.py                          # numbers of the figures, in PATH_RESULTS/gathered
+python figures.py --only m05_skill        # one or several figures, all of them without --only
+```
+
 ## Results
 
 `PATH_RESULTS/<name>/<date>/summary.npz`, in physical units (mmol/m³, mg/m³, psu, °C, m). Channels C = 129: oxygen,
