@@ -1,6 +1,7 @@
 r"""A collection of tools for various tasks."""
 
 __all__ = [
+    "assert_repository",
     "load_configuration",
     "generate_run_name",
     "extract_model_hash",
@@ -20,6 +21,21 @@ from itertools import product
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+
+def assert_repository(root: Path) -> None:
+    r"""Assert that Python imports poseidon from a given repository, and not from another installed copy.
+
+    Arguments:
+        root : Folder of the repository.
+    """
+
+    # Imported here, so that a job checks its own interpreter and not the one of the submission
+    import poseidon
+
+    path = Path(poseidon.__file__).resolve()
+    if not path.is_relative_to(Path(root).resolve()):
+        raise ImportError(f"ERROR - poseidon comes from {path}, set PYTHONPATH={root}.")
 
 
 def load_configuration(path: str | Path) -> list[dict[str, Any]]:

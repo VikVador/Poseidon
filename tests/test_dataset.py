@@ -1,10 +1,14 @@
 r"""Tests for poseidon.data."""
 
+import numpy as np
 import pytest
 import torch
 
+from pathlib import Path
+
 from poseidon.data import DATASET_DATES_EXCLUDED, C, X, Y, Z
 from poseidon.data.dataset import PoseidonDataset, get_dates, untransform
+from poseidon.data.tools import compute_daily_statistics, create_array
 from poseidon.data.weights import get_weights_date, get_weights_loss, get_weights_mask
 
 
@@ -25,6 +29,58 @@ def test_get_dates_edge() -> None:
 
     assert not set(DATASET_DATES_EXCLUDED) & set(dates)
     assert len(dates) == len(set(dates))
+
+
+def test_create_array_typical(tmp_path: Path) -> None:
+    r"""Determines if an array of the right shape and type is created."""
+
+    create_array(tmp_path / "states.npy", (3, 2))
+    array = np.load(tmp_path / "states.npy", mmap_mode="r")
+
+    assert array.shape == (3, 2) and array.dtype == np.float32
+
+
+def test_create_array_edge(tmp_path: Path) -> None:
+    r"""Determines if an existing array is refused and left untouched."""
+
+    path = tmp_path / "states.npy"
+    np.save(path, np.ones((3, 2), dtype=np.float32))
+    before = path.read_bytes()
+
+    with pytest.raises(FileExistsError):
+        create_array(path, (3, 2))
+    assert path.read_bytes() == before
+
+
+def test_compute_daily_statistics_typical() -> None:
+    r"""Determines if the statistics match NumPy on the valid values, with a circular window."""
+
+    rng = np.random.default_rng(0)
+    values = rng.normal(5.0, 2.0, size=(10, 6, 1, 2, 2))
+    values[:3, 0, 0, 0, 0] = np.nan
+    valid = ~np.isnan(values)
+    x = np.nan_to_num(values)
+    sea = np.ones((1, 2, 2), dtype=bool)
+    moments = valid.sum(0), x.sum(0), (x**2).sum(0)
+
+    mean, std = compute_daily_statistics(*moments, sea, window=1)
+    window = values[:, [5, 0, 1]].reshape(-1, 2, 2)
+
+    assert np.allclose(mean[0, 0], np.nanmean(window, 0))
+    assert np.isclose(std[0, 0], np.sqrt(np.nanvar(window, 0).mean()))
+
+
+def test_compute_daily_statistics_edge() -> None:
+    r"""Determines if a pixel never valid takes the mean of its level, and the land stays at 0."""
+
+    count = np.ones((4, 1, 1, 3))
+    count[..., 0] = 0
+    total = 7.0 * count
+    sea = np.array([[[True, True, False]]])
+
+    mean, _ = compute_daily_statistics(count, total, total * 7.0, sea, window=1)
+
+    assert np.allclose(mean[:, 0, 0], [7.0, 7.0, 0.0])
 
 
 @pytest.mark.integration

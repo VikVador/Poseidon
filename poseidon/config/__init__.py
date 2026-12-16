@@ -34,15 +34,15 @@ PATH_POS_SCRATCH = PATH_MAIN_SCRATCH / "poseidon"
 
 # ----- Subfolders
 #
-PATH_DAYS        = PATH_POS_PROJECT / "datasets" / "days"
+PATH_DAYS        = PATH_POS_PROJECT / "datasets" / "states"
 PATH_MODELS      = PATH_POS_PROJECT / "models"
 PATH_DIAGNOSTICS = PATH_POS_PROJECT / "diagnostics"
+PATH_MASK        = PATH_POS_PROJECT / "datasets" / "structure" / "mask_black_sea.zarr"
 
 # ----- Shared with Neptune
 #
-# Paths of the NEMO files of each month, the cleaned land/sea mask and the statistics of the states (1998-2017)
+# Paths of the NEMO files of each month and statistics of the states (1998-2017)
 PATH_NEP_PROJECT = PATH_MAIN_PROJECT / "neptune"
 PATH_GRID_T      = PATH_NEP_PROJECT / "paths" / "grid_T.txt"
 PATH_PTRC        = PATH_NEP_PROJECT / "paths" / "ptrc_T.txt"
-PATH_MASK        = PATH_NEP_PROJECT / "datasets" / "structure"  / "black_sea_phys_bio_hr001_mask_cleaned.zarr"
 PATH_STATS       = PATH_NEP_PROJECT / "datasets" / "statistics" / "black_sea_phys_bio_hr001_statistics_states_cleaned.zarr"

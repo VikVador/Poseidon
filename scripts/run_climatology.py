@@ -6,58 +6,51 @@ import numpy as np
 
 from datetime import date as Date
 from dawgz import job, schedule
+from pathlib import Path
 
 import poseidon
 
 from poseidon.config import PATH_DAYS
 from poseidon.data import C, X, Y
+from poseidon.data.tools import compute_daily_statistics
 from poseidon.data.weights import get_weights_mask
-from poseidon.tools import freeze_modules, load_configuration
+from poseidon.tools import assert_repository, freeze_modules, load_configuration
 
 # Half width [days] of the window over which the days of the year are pooled
 WINDOW = 7
-
-
-def smooth(values: np.ndarray, window: int) -> np.ndarray:
-    r"""Sum values over a circular window of days of the year.
-
-    Arguments:
-        values : Values of each day of the year (366, *).
-        window : Half width of the window [days].
-
-    Returns:
-        values : Sums over the window, same shape.
-    """
-    return sum(np.roll(values, shift, axis=0) for shift in range(-window, window + 1))
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def compute_climatology() -> None:
-    r"""Compute the daily mean fields and standard deviations of the training states, standardized by none."""
+    r"""Compute the daily mean fields and standard deviations of the training states, without their NaNs."""
+
+    # Security
+    assert_repository(ROOT)
+    assert PATH_DAYS.name == "states", f"ERROR - Unexpected output folder {PATH_DAYS}."
+    for name in ("climatology_mean.npy", "climatology_std.npy"):
+        if (PATH_DAYS / name).exists():
+            raise FileExistsError(f"ERROR - {PATH_DAYS / name} exists, remove it first.")
 
     dates = json.loads((PATH_DAYS / "training.json").read_text())
     array = np.load(PATH_DAYS / "training.npy", mmap_mode="r")
     sea = get_weights_mask().numpy().astype(bool)
 
     # Double precision, since the variance is the difference of two close moments
-    count = np.zeros((366, 1, 1, 1))
+    count = np.zeros((366, C, Y, X), dtype=np.float32)
     total = np.zeros((366, C, Y, X))
     squares = np.zeros((366, C, Y, X))
     for t, d in enumerate(dates):
         doy = Date.fromisoformat(d).timetuple().tm_yday - 1
-        x = np.nan_to_num(np.asarray(array[t], dtype=np.float64))
-        count[doy] += 1
+        x = np.asarray(array[t], dtype=np.float64)
+        valid = ~np.isnan(x)
+        x[~valid] = 0.0
+        count[doy] += valid
         total[doy] += x
         squares[doy] += x**2
 
-    count, total, squares = smooth(count, WINDOW), smooth(total, WINDOW), smooth(squares, WINDOW)
-    mean = total / count
-
-    # One standard deviation per channel and day, pooled over the sea pixels of the anomalies
-    variance = np.where(sea, squares / count - mean**2, 0.0).sum((-2, -1)) / sea.sum((-2, -1))
-    std = np.sqrt(np.maximum(variance, 1e-12))
-
-    np.save(PATH_DAYS / "climatology_mean.npy", np.where(sea, mean, 0.0).astype(np.float32))
-    np.save(PATH_DAYS / "climatology_std.npy", std.astype(np.float32))
+    mean, std = compute_daily_statistics(count, total, squares, sea, WINDOW)
+    np.save(PATH_DAYS / "climatology_mean.npy", mean)
+    np.save(PATH_DAYS / "climatology_std.npy", std)
 
 
 if __name__ == "__main__":
@@ -84,5 +77,12 @@ if __name__ == "__main__":
         r"""Compute the daily statistics."""
         compute_climatology()
 
+    assert_repository(ROOT)
     freeze_modules([poseidon])
-    schedule(climatology, name="POS-CLIM", backend=args.backend, export="ALL")
+    schedule(
+        climatology,
+        name="POS-CLIM",
+        backend=args.backend,
+        export="ALL",
+        env=[f"export PYTHONPATH={ROOT}"],
+    )

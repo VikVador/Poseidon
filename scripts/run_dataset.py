@@ -6,15 +6,25 @@ import json
 import numpy as np
 
 from dawgz import after, job, schedule
+from pathlib import Path
 
 import poseidon
 
 from poseidon.config import PATH_DAYS
 from poseidon.data import C, X, Y
 from poseidon.data.dataset import SPLITS, PoseidonDataset, get_dates, load_state
-from poseidon.data.tools import get_paths_by_date
+from poseidon.data.tools import create_array, get_paths_by_date
 from poseidon.data.weights import get_weights_mask
-from poseidon.tools import freeze_modules, load_configuration
+from poseidon.tools import assert_repository, freeze_modules, load_configuration
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def assert_paths() -> None:
+    r"""Assert that the code and the output folder are the ones of this repository."""
+
+    assert_repository(ROOT)
+    assert PATH_DAYS.name == "states", f"ERROR - Unexpected output folder {PATH_DAYS}."
 
 
 def prepare() -> None:
@@ -31,9 +41,7 @@ def prepare() -> None:
                 f"ERROR - No NEMO file for {len(missing)} dates, e.g. {missing[:3]}."
             )
 
-        np.lib.format.open_memmap(
-            PATH_DAYS / f"{split}.npy", mode="w+", dtype=np.float32, shape=(len(dates), C, Y, X)
-        )
+        create_array(PATH_DAYS / f"{split}.npy", (len(dates), C, Y, X))
         (PATH_DAYS / f"{split}.json").write_text(json.dumps(dates))
 
 
@@ -61,7 +69,7 @@ def fill(year: int) -> None:
 
 
 def check() -> None:
-    r"""Measure the moments of the standardized states and the NaNs on sea, for each split and channel."""
+    r"""Measure the moments of the standardized states and count the NaNs on sea, for each split and channel."""
 
     report = {}
     for split in SPLITS:
@@ -77,10 +85,10 @@ def check() -> None:
                 .numpy()
                 .astype(np.float64)
             )
-            x[~sea] = 0.0
-            nans += np.isnan(x).sum((-2, -1))
-            x = np.nan_to_num(x)
-            count += sea.sum((-2, -1))
+            valid = sea & ~np.isnan(x)
+            x = np.where(valid, x, 0.0)
+            nans += (sea & ~valid).sum((-2, -1))
+            count += valid.sum((-2, -1))
             total += x.sum((-2, -1))
             squares += (x**2).sum((-2, -1))
 
@@ -89,7 +97,7 @@ def check() -> None:
             "days": len(array),
             "mean": mean.tolist(),
             "std": np.sqrt(np.maximum(squares / count - mean**2, 0)).tolist(),
-            "nans": (nans / count).tolist(),
+            "nans": nans.astype(int).tolist(),
         }
 
     (PATH_DAYS / "check.json").write_text(json.dumps(report))
@@ -120,6 +128,7 @@ if __name__ == "__main__":
     @job(**config["Prepare"])
     def preparing() -> None:
         r"""Create the empty arrays and the lists of dates."""
+        assert_paths()
         prepare()
 
     @after(preparing)
@@ -130,13 +139,22 @@ if __name__ == "__main__":
         Arguments:
             i : Index of the year.
         """
+        assert_paths()
         fill(years[i])
 
     @after(filling)
     @job(**config["Check"])
     def checking() -> None:
         r"""Measure the moments of the standardized states."""
+        assert_paths()
         check()
 
+    assert_paths()
     freeze_modules([poseidon])
-    schedule(checking, name="POS-DATA", backend=args.backend, export="ALL")
+    schedule(
+        checking,
+        name="POS-DATA",
+        backend=args.backend,
+        export="ALL",
+        env=[f"export PYTHONPATH={ROOT}"],
+    )

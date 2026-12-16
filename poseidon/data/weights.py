@@ -49,7 +49,7 @@ def _prepare(t: Tensor, dim: int, device: torch.device | str | None) -> Tensor:
 
 
 def _mask_dataarray() -> xr.DataArray:
-    r"""Load the cleaned land/sea mask of Neptune, cropped to the domain.
+    r"""Load the land/sea mask of the paper, cropped to the domain.
 
     Returns:
         mask : Binary data array (Z, Y, X), with 1 on sea and 0 on land.
