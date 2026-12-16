@@ -47,6 +47,7 @@ section-order = ["future", "third-party", "first-party", "local-folder"]
 preview = true
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 markers = ["integration: needs the datasets of the cluster, skipped in the CI"]
 
 [tool.setuptools.packages.find]
