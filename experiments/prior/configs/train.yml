@@ -20,9 +20,9 @@ State:
     "resize"           : [true]
 
 Training:
-    "batch_size_per_step"    : [128]
-    "batch_size_per_gpu"     : [16]
-    "samples_validation"     : [256]
+    "batch_size_per_step"    : [112]
+    "batch_size_per_gpu"     : [14]
+    "samples_validation"     : [224]
     "steps_update"           : [1000000]
     "steps_logging"          : [64]
     "steps_validation"       : [4000]
@@ -57,7 +57,7 @@ Model:
     "patch_size"       : [8]
     "rope"             : [true]
     "head_channels"    : [256]
-    "head_blocks"      : [2]
+    "head_blocks"      : [4]
     "head_kernel_size" : [7]
     "encoder_channels" : [[256, 256]]
     "encoder_blocks"   : [[5, 3]]
