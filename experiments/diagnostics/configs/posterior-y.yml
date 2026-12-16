@@ -22,4 +22,4 @@ Cluster:
   "cpus"           : [4]
   "ram"            : ["16GB"]
   "time"           : ["01:45:00"]
-  "array_throttle" : [48]
+  "array_throttle" : [32]
