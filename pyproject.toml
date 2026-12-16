@@ -46,5 +46,8 @@ section-order = ["future", "third-party", "first-party", "local-folder"]
 [tool.ruff.format]
 preview = true
 
+[tool.pytest.ini_options]
+markers = ["integration: needs the datasets of the cluster, skipped in the CI"]
+
 [tool.setuptools.packages.find]
 include = ["poseidon*"]

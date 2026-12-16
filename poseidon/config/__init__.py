@@ -49,6 +49,13 @@ PATH_MASK_V  = PATH_POS_PROJECT / "datasets" / "structure"  / "mask_variables.za
 PATH_STAT    = PATH_POS_PROJECT / "datasets" / "statistics" / "statistics_black_sea_HR001_1980_2017.zarr"
 PATH_STAT_MV = PATH_POS_PROJECT / "datasets" / "statistics" / "mean_var"
 
+# ----- Diagnostics
+#
+# Days of the simulation, one array per split, NaN on land and where a value is aberrant
+PATH_STATES  = PATH_POS_PROJECT / "datasets"    / "states"
+PATH_UNET    = PATH_POS_PROJECT / "models"      / "PAPER_unet_1.0.0" / "grl-model-unet-weights.pth"
+PATH_RESULTS = PATH_POS_PROJECT / "diagnostics" / "james-review"
+
 # ----- Dataset | Deep Learning
 #
 PATH_DATA = PATH_POS_SCRATCH / "datasets" / "deep_learning_black_sea_HR001_1980_2023.zarr"
@@ -79,7 +86,7 @@ PATH_OBSERVATIONS_SATELLITE = {
             "L4": PATH_OBS / "observations_2011_2019_satellite_salinity_L4_shelf.zarr",
         },
         "sea_surface_height": {
-            "L3": None,
+            "L3": PATH_OBS / "observations_2018_2022_satellite_sea_surface_height_L3_shelf.zarr",
             "L4": PATH_OBS / "observations_1998_2022_satellite_sea_surface_height_L4_shelf.zarr",
         },
         "temperature": {
@@ -97,7 +104,7 @@ PATH_OBSERVATIONS_SATELLITE = {
             "L4": PATH_OBS / "observations_2011_2019_satellite_salinity_L4.zarr",
         },
         "sea_surface_height": {
-            "L3": None,
+            "L3": PATH_OBS / "observations_2018_2022_satellite_sea_surface_height_L3.zarr",
             "L4": PATH_OBS / "observations_1998_2022_satellite_sea_surface_height_L4.zarr",
         },
         "temperature": {

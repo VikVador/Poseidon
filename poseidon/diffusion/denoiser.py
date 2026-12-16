@@ -9,7 +9,6 @@ from typing import Callable
 
 # isort: split
 from poseidon.diffusion.backbone import PoseidonBackbone
-from poseidon.diffusion.wrappers import PoseidonTrajectoryWrapper
 from poseidon.math import gmres
 
 
@@ -65,13 +64,14 @@ class PoseidonMMPSDenoiser(nn.Module):
         | https://arxiv.org/abs/2405.13712
 
     Information:
-        1. Be careful to wrap the denoiser model with :class:`PoseidonTrajectoryWrapper`.
+        1. Trajectories longer than a blanket need :class:`PoseidonTrajectoryWrapper` around the denoiser.
         2. Observations are standardized, don't forget to scale cov_y accordingly.
 
     Arguments:
         denoiser: A Gaussian denoiser.
         y: An observation y ~ 𝒩(Ax, Σᵧ) of shape (M).
-        A: Observation operator x ↦ Ax. It should take in a vector x of shape (B, D) and return a vector of shape (B, M).
+        A: Linear observation operator x ↦ Ax. It should take in a vector x of shape (B, D) and return a vector of shape
+            (B, M). It must have no offset, as it is also used for the Jacobian-vector product of the covariance.
         cov_y: Covariance matrix or the noise variance Σᵧ if the covariance is diagonal, with shape (), (D), or (D, D).
         tweedie_covariance: Whether to use the Tweedie covariance formula or not. If False, use Σₜ instead.
         iterations: Number of solver iterations.
@@ -79,7 +79,7 @@ class PoseidonMMPSDenoiser(nn.Module):
 
     def __init__(
         self,
-        denoiser: PoseidonTrajectoryWrapper,
+        denoiser: nn.Module,
         y: Tensor,
         A: Callable[[Tensor], Tensor],
         cov_y: Tensor,
@@ -105,25 +105,17 @@ class PoseidonMMPSDenoiser(nn.Module):
             x_hat = self.denoiser(x_t, sigma_t, cond, **kwargs)
             y_hat = self.A(x_hat)
 
-        def A_lin(v):
-            # Use finite differences to approximate JVP since grid_sample doesn't support forward AD
-            with torch.no_grad():
-                eps = 1e-5
-                return (self.A(x_hat.detach() + eps * v.detach()) - self.A(x_hat.detach() - eps * v.detach())) / (
-                    2 * eps
-                )
-
         def At(v):
             return torch.autograd.grad(y_hat, x_hat, v, retain_graph=True)[0]
 
         if self.tweedie_covariance:
             if len(self.cov_y.shape) <= 1:
-                cov_y = lambda v: self.cov_y * v + A_lin(
+                cov_y = lambda v: self.cov_y * v + self.A(
                     cov_t * torch.autograd.grad(x_hat, x_t, At(v), retain_graph=True)[0]
                 )
             else:
                 # Matrix - batched vector product: (D, D) @ (B, D) -> (B, D)
-                cov_y = lambda v: torch.einsum("ij, bj->bi", self.cov_y, v) + A_lin(
+                cov_y = lambda v: torch.einsum("ij, bj->bi", self.cov_y, v) + self.A(
                     cov_t * torch.autograd.grad(x_hat, x_t, At(v), retain_graph=True)[0]
                 )
         else:
