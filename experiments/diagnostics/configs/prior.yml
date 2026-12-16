@@ -1,0 +1,25 @@
+# ====================================
+#           P O S E I D O N
+# ====================================
+#
+# ===== Ensemble =====
+#
+Experiment:
+  "name"         : ["prior"]
+  "observations" : ["none"]
+  "members"      : [128]
+  "batch_size"   : [8]
+  "iterations"   : [1]
+  "whiten"       : [false]
+  "kept_dates"   : [["01-15", "02-13", "04-15", "05-15", "06-21", "07-15", "08-15", "09-15", "10-15", "11-15"]]
+
+# ===== One job per date =====
+#
+Cluster:
+  "account"        : ["bsmfc"]
+  "partition"      : ["gpu"]
+  "gpus"           : [1]
+  "cpus"           : [4]
+  "ram"            : ["16GB"]
+  "time"           : ["00:30:00"]
+  "array_throttle" : [32]

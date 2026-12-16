@@ -10,15 +10,11 @@ import torch.nn as nn
 
 from abc import abstractmethod
 from torch import Tensor
-from tqdm import tqdm
-from typing import Tuple
 
 # isort: split
 from poseidon.diffusion.denoiser import PoseidonDenoiser
 from poseidon.diffusion.schedulers import PoseidonNoiseScheduler
 from poseidon.math import gauss_legendre
-
-DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
 class Sampler(nn.Module):
@@ -33,22 +29,17 @@ class Sampler(nn.Module):
     Arguments:
         denoiser: A denoiser model d(xₜ) ≈ E[x | xₜ]
         schedule: A noise schedule.
-        dimensions: Spatial dimensions of the trajectory (C, X, Y).
     """
 
     def __init__(
         self,
         denoiser: PoseidonDenoiser,
         schedule: nn.Module,
-        dimensions: Tuple[int, int, int],
     ):
         super().__init__()
 
-        self.C, self.X, self.Y = dimensions
-
         self.denoiser = denoiser
         self.schedule = schedule
-        self.steps = 1
 
     @abstractmethod
     def forward(self, x1: Tensor) -> Tensor:
@@ -80,10 +71,9 @@ class LMSSampler(Sampler):
         self,
         denoiser: PoseidonDenoiser,
         schedule: PoseidonNoiseScheduler,
-        dimensions: Tuple[int, int, int],
         order: int = 3,
     ):
-        super().__init__(denoiser=denoiser, schedule=schedule, dimensions=dimensions)
+        super().__init__(denoiser=denoiser, schedule=schedule)
         self.order = order
 
     @staticmethod
@@ -115,55 +105,32 @@ class LMSSampler(Sampler):
         return gauss_legendre(lj, tj[-1], ti, n=order // 2 + 1)
 
     @torch.no_grad()
-    def forward(
-        self,
-        trajectory_size: int,
-        ensemble_size: int,
-        steps: int = 32,
-        conditioning: Tensor = None,
-    ) -> Tensor:
-        r"""Sampling trajectories."""
+    def forward(self, x1: Tensor, conditioning: Tensor, steps: int = 256) -> Tensor:
+        r"""Samples a batch of states.
 
-        members, self.steps, progression = (
-            [],
-            steps,
-            tqdm(
-                total=steps,
-                desc="| POSEIDON | Generating",
-            ),
-        )
+        Arguments:
+            x1: Standard Gaussian noise, (B, D).
+            conditioning: Conditioning tensor of each sample, (B, K).
+            steps: Number of steps.
 
-        for _ in range(ensemble_size):
-            # Initial noise
-            sigma_t = self.schedule(torch.tensor([1]))
+        Returns:
+            Samples from p(x₀ | x₁), (B, D).
+        """
+        time = torch.linspace(1, 0, steps + 1, device=x1.device)
+        sigmas = self.schedule(time)
+        ratio = sigmas.double()
+        xt = sigmas[0] * x1
 
-            # Initial state
-            xt = (sigma_t * torch.randn(self.C, trajectory_size, self.X, self.Y)).to(DEVICE)
+        # Stores N past derivatives for Adams-Bashforth
+        derivatives = []
 
-            # Others
-            time = torch.linspace(1, 0, self.steps + 1).to(DEVICE)
-            sigmas = self.schedule(time).squeeze()
-            ratio = sigmas.double()
+        for s, sigma_t in enumerate(sigmas[:-1]):
+            q_t = self.denoiser(xt, sigma_t.expand(len(xt), 1), conditioning)
+            derivatives.append((xt - q_t) / sigma_t)
+            if len(derivatives) > self.order:
+                derivatives.pop(0)
 
-            # Stores N past derivatives for Adams-Bashforth
-            derivatives = []
+            coefficients = self.adams_bashforth(ratio, s + 1, order=len(derivatives)).to(xt)
+            xt = xt + sum(c * d for c, d in zip(coefficients, derivatives))
 
-            for s, sigma_t in enumerate(sigmas[:-1]):
-                q_t = self.denoiser(xt, sigma_t, conditioning)
-                z_t = (xt - q_t) / sigma_t
-
-                derivatives.append(z_t)
-                if len(derivatives) > self.order:
-                    derivatives.pop(0)
-
-                coefficients = self.adams_bashforth(ratio, s + 1, order=len(derivatives))
-                coefficients = coefficients.to(xt)
-                delta = sum(c * d for c, d in zip(coefficients, derivatives))
-
-                xt = xt + delta
-                if s % ensemble_size == 0:
-                    progression.update(1)
-
-            members.append(xt)
-
-        return torch.stack(members, dim=0)
+        return xt
