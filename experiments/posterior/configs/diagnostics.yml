@@ -1,0 +1,31 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["poseidon-posterior"]
+    "mode"    : ["online"]
+
+Cluster:
+    "posterior":
+        "account"   : ["bsmfc"]
+        "partition" : ["gpu"]
+        "time"      : ["02:00:00"]
+        "cpus"      : [8]
+        "gpus"      : [1]
+        "ram"       : ["60GB"]
+    "figures":
+        "account"   : ["bsmfc"]
+        "partition" : ["shared"]
+        "time"      : ["00:30:00"]
+        "cpus"      : [4]
+        "ram"       : ["32GB"]
+
+Evaluation:
+    "split"         : ["validation"]
+    "full"          : [false]
+    "stride"        : [2]
+    "days_per_job"  : [8]
+    "members"       : [32]
+    "steps"         : [128]
+    "iterations"    : [1]
+    "batch_size"    : [16]
+    "shown"         : [[0, 182, 364, 546]]
+    "shown_members" : [4]
