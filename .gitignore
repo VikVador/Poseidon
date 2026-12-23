@@ -189,3 +189,8 @@ cython_debug/
 #.idea/
 logs/jupiter_notebook.err
 scripts/configs/template.yml
+
+# Dawgz and WandB folders of the experiments and scripts
+.dawgz/
+**/.dawgz/
+**/wandb/
