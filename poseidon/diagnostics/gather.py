@@ -215,25 +215,22 @@ def gather_skill(comparisons: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.n
     r"""Gathers the skill, the spread and their ratio, for winter and summer.
 
     Information:
-        The value of a season is the square root of the mean over its days of the squared errors (or of the variances),
-        its band holds the quartiles of the daily values.
+        The value of a season is the median of its daily values and its band holds their quartiles, as in the paper. The
+        winter is January and February, the summer is June to September.
 
     Returns:
-        values: Season value, then first and last quartile of the days, for the skill, the spread and the ratio, per
+        values: Median, then first and last quartile of the days, for the skill, the spread and the ratio, per
             experiment, season (winter, summer) and channel (3, 3, E, 2, C).
     """
     values = np.full((3, 3, len(comparisons), 2, comparisons[0]["mse"].shape[1]), np.nan)
     for e, comparison in enumerate(comparisons):
-        seasons = np.array([season(date) for date in comparison["dates"].tolist()])
-        for s, index in enumerate([0, 2]):
-            mse, variance = (comparison[key][seasons == index] for key in ["mse", "variance"])
+        months = np.array([month(date) for date in comparison["dates"].tolist()])
+        for s, kept in enumerate([(1, 2), MONTHS]):
+            mse, variance = (comparison[key][np.isin(months, kept)] for key in ["mse", "variance"])
             if len(mse) == 0:
                 continue
-            for m, squares in enumerate([mse, variance]):
-                values[0, m, e, s] = np.sqrt(squares.mean(axis=0))
-                values[1:, m, e, s] = np.quantile(np.sqrt(squares), [0.25, 0.75], axis=0)
-            values[0, 2, e, s] = values[0, 1, e, s] / values[0, 0, e, s]
-            values[1:, 2, e, s] = np.quantile(np.sqrt(divide(variance, mse)), [0.25, 0.75], axis=0)
+            for m, squares in enumerate([mse, variance, divide(variance, mse)]):
+                values[:, m, e, s] = np.quantile(np.sqrt(squares), [0.5, 0.25, 0.75], axis=0)
     return {"values": values}
 
 

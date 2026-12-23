@@ -639,9 +639,9 @@ def figure_skill(root: Path) -> plt.Figure:
                 ax.axhspan(*MIXED_LAYER[season], color=GREY, alpha=0.12, lw=0, zorder=0)
                 for name, style, color in [("prior", "--", GREY), ("posterior-y", "-", COLORS[var])]:
                     channels = slice(CHANNELS[var], CHANNELS[var] + 32)
-                    mean, low, high = values[:, m, COMPARED.index(name), s, channels]
+                    median, low, high = values[:, m, COMPARED.index(name), s, channels]
                     ax.fill_betweenx(DEPTH, low, high, color=color, alpha=0.25, lw=0)
-                    ax.plot(mean, DEPTH, style, color=color)
+                    ax.plot(median, DEPTH, style, color=color)
                 depth_axis(ax, c == 0)
                 if r == 0:
                     ax.set_title(label(var))

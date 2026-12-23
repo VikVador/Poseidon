@@ -67,16 +67,16 @@ def test_compute_crps_typical():
 
 
 def test_gather_skill_typical():
-    r"""Determines if the seasons are quadratic means, winter and summer apart."""
+    r"""Determines if the seasons are the medians of the days, winter (January, February) and summer (June to September)."""
     comparison = {
         "dates": np.array(["2021-01-01", "2021-01-03", "2021-07-01", "2021-09-01"]),
         "mse": np.array([[1.0], [49.0], [4.0], [100.0]]),
         "variance": np.array([[9.0], [16.0], [4.0], [100.0]]),
     }
     values = gather.gather_skill([comparison])["values"]
-    assert np.allclose(values[0, 0, 0, :, 0], [5, 2])
-    assert np.allclose(values[0, 1, 0, :, 0], [np.sqrt(12.5), 2])
-    assert np.allclose(values[0, 2, 0, :, 0], [np.sqrt(12.5) / 5, 1])
+    assert np.allclose(values[0, 0, 0, :, 0], [4, 6])
+    assert np.allclose(values[0, 1, 0, :, 0], [3.5, 6])
+    assert np.allclose(values[0, 2, 0, :, 0], [(3 + 4 / 7) / 2, 1])
     assert np.allclose(values[1:, 0, 0, 0, 0], [2.5, 5.5])
 
 
