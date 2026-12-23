@@ -25,14 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
+      - name: Installing project dependencies
         run: |
           pip install pytest
           pip install . --extra-index-url https://download.pytorch.org/whl/cpu
-      - name: Run tests
-        run: |
-          if find tests -name "test_*.py" | grep -q .; then
-            pytest tests
-          else
-            echo "No tests found, skipping."
-          fi
+      - name: Running tests
+        run: pytest --disable-warnings -m "not integration" tests

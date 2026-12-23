@@ -1,94 +1,83 @@
-r"""Generation of states from the prior or from the posterior of the diffusion model."""
-
-__all__ = [
-    "load_denoiser",
-    "generate",
-]
+r"""Generation of ensembles with the model of the paper."""
 
 import torch
 
-from azula.denoise import Denoiser
-from azula.guidance import MMPSDenoiser
-from azula.linalg.covariance import IsotropicCovariance
-from azula.sample import zABSampler
-from collections.abc import Callable
 from torch import Tensor
+from typing import Optional
 
-from poseidon.config import PATH_MODELS
-from poseidon.data import C, X, Y
-from poseidon.data.weights import get_weights_date
-from poseidon.model import create_denoiser, load_checkpoint, noise_time
+# isort: split
+from poseidon.config import PATH_UNET
+from poseidon.data.mappings import from_tensor_to_progressive_time
+from poseidon.data.states import unstandardize
+from poseidon.diffusion.backbone import PoseidonBackbone
+from poseidon.diffusion.denoiser import PoseidonDenoiser, PoseidonMMPSDenoiser
+from poseidon.diffusion.operator import ObservationOperator
+from poseidon.diffusion.sampler import LMSSampler
+from poseidon.diffusion.schedulers import PoseidonNoiseScheduler
 
+# Architecture of the U-Net of the paper, see experiments/diffusion/configs
+CONFIG_UNET = {
+    "kernel_size": [1, 3, 3],
+    "mod_features": 64,
+    "ffn_factor": 1,
+    "hid_blocks": [2, 2, 3, 3],
+    "hid_channels": [512, 1024, 1024, 2048],
+    "checkpointing": False,
+}
 
-def load_denoiser(checkpoint: str, device: torch.device | str | None = None) -> Denoiser:
-    r"""Load a denoiser, frozen, from a checkpoint.
-
-    Arguments:
-        checkpoint : Folder of the checkpoint in PATH_MODELS, e.g. 'PRIOR_hc1024_hb16_ps4__ABCD/ema'.
-        device     : Target device, the GPU if there is one when None.
-
-    Returns:
-        denoiser : Denoiser in evaluation mode, without gradients for its weights.
-    """
-
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    config, state = load_checkpoint(PATH_MODELS / checkpoint)
-    denoiser = create_denoiser(**config)
-    denoiser.load_state_dict(state)
-
-    return denoiser.to(device).eval().requires_grad_(False)
+# Batch, channels, days, latitude and longitude of a state
+DIMENSIONS = (1, 129, 1, 128, 256)
 
 
-def generate(
-    denoiser: Denoiser,
-    dates: list[str],
-    steps: int = 256,
-    batch_size: int = 16,
-    y: Tensor | None = None,
-    A: Callable[[Tensor], Tensor] | None = None,
+def load_denoiser(device: str = "cuda") -> PoseidonDenoiser:
+    r"""Loads the denoiser of the paper, frozen."""
+    backbone = PoseidonBackbone(config_nn=CONFIG_UNET, dimensions=DIMENSIONS)
+    checkpoint = torch.load(PATH_UNET, weights_only=True, map_location="cpu", mmap=True)
+    backbone.load_state_dict(checkpoint.get("model_state_dict", checkpoint))
+    return PoseidonDenoiser(backbone).eval().requires_grad_(False).to(device)
+
+
+def generate_ensemble(
+    denoiser: PoseidonDenoiser,
+    date: str,
+    members: int,
+    batch_size: int,
+    operator: Optional[ObservationOperator] = None,
     iterations: int = 1,
-    order: int = 3,
-    sigma_min: float = 1e-3,
+    steps: int = 256,
+    seed: int = 0,
 ) -> Tensor:
-    r"""Generate states from the prior p(x | d), or from the posterior p(x | y, d) with MMPS.
+    r"""Generates an ensemble from the prior, or from the posterior when there are observations.
 
     Arguments:
-        denoiser    : Denoiser of the states.
-        dates       : Date string 'YYYY-MM-DD' of each state to generate, one state per date.
-        steps       : Number of steps of the Adams-Bashforth sampler, from pure noise to sigma_min.
-        batch_size  : Number of states generated at once.
-        y           : Whitened observations (D,), None for the prior.
-        A           : Whitened observation operator, (B, C, Y, X) to (B, D), with y ~ N(A(x), I).
-        iterations  : Number of GMRES iterations of MMPS.
-        order       : Order of the Adams-Bashforth sampler.
-        sigma_min   : Noise level at which the sampler ends and the clean-state prediction is returned [-].
+        denoiser: Denoiser of the paper.
+        date: Day of the ensemble (YYYY-MM-DD), only its day of the year matters.
+        members: Number of members.
+        batch_size: Number of members generated at once.
+        operator: Observation operator, which holds the observations.
+        iterations: Number of iterations of the solver of MMPS.
+        steps: Number of steps of the sampler.
+        seed: Seed of the initial noise.
 
     Returns:
-        x : Standardized states (len(dates), C, Y, X), in float32 on the device of the denoiser.
+        members: States in physical units, on the CPU (members, C, Y, X).
     """
+    device = next(denoiser.buffers()).device
+    generator = torch.Generator().manual_seed(seed)
 
-    # Security
-    assert (y is None) == (A is None), "ERROR - y and A are given together, or not at all."
+    model = denoiser
+    if operator is not None:
+        operator = operator.to(device)
+        model = PoseidonMMPSDenoiser(denoiser, operator.y, operator, operator.cov_y, iterations=iterations).to(device)
+    sampler = LMSSampler(model, PoseidonNoiseScheduler(sigma_min=1e-4, sigma_max=1e4), order=3)
 
-    device = next(denoiser.parameters()).device
-    if y is not None:
-        denoiser = MMPSDenoiser(
-            denoiser, y=y, A=A, cov_y=IsotropicCovariance(1.0), iterations=iterations
-        )
-
-    # Below sigma_min the sampler draws horizontal stripes along the coasts: all its steps are spent above it
-    t_min = noise_time(denoiser.schedule, torch.tensor(sigma_min, dtype=torch.float64)).item()
-    sampler = zABSampler(denoiser, order=order, start=1.0, stop=t_min, steps=steps, silent=True)
-
+    _, C, _, Y, X = DIMENSIONS
+    day = from_tensor_to_progressive_time(torch.tensor([[int(v) for v in date.split("-")]])).to(device)
     states = []
-    for start in range(0, len(dates), batch_size):
-        date = get_weights_date(dates[start : start + batch_size], device=device)
-        x1 = sampler.init((len(date), C, Y, X), device=device)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-            x_min = sampler(x1, date=date)
-            t = torch.tensor(t_min, device=device)
-            states.append(denoiser(x_min, t, date=date).mean.float())
+    for size in torch.arange(members).split(batch_size):
+        x1 = torch.randn(len(size), C * Y * X, generator=generator).to(device)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            x0 = sampler(x1, day.expand(len(size), 1), steps=steps)
+        states.append(unstandardize(x0.float().unflatten(1, (C, Y, X))).cpu())
 
     return torch.cat(states)

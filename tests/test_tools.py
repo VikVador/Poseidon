@@ -1,22 +1,15 @@
-r"""Tests for poseidon.tools."""
+r"""Tests of the tools."""
 
 import pytest
 
 from pathlib import Path
 
-import poseidon
-
-from poseidon.tools import assert_repository
-
-
-def test_assert_repository_typical() -> None:
-    r"""Determines if the repository poseidon is imported from is accepted."""
-
-    assert_repository(Path(poseidon.__file__).parents[1])
+# isort: split
+from poseidon.training.tools import assert_repository
 
 
-def test_assert_repository_edge(tmp_path: Path) -> None:
-    r"""Determines if another repository is refused."""
-
+def test_assert_repository(tmp_path: Path) -> None:
+    r"""Determines if a copy of poseidon from another repository is refused."""
+    assert_repository(Path(__file__).resolve().parents[1])
     with pytest.raises(ImportError):
         assert_repository(tmp_path)

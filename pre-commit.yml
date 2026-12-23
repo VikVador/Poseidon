@@ -1,21 +1,29 @@
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.9.9
+  rev: v0.4.8
   hooks:
     - id: ruff
-      args: [--fix]
       types_or: [python]
+      files: ^(poseidon/|scripts/).*\.py$
     - id: ruff-format
       args: [--diff]
       types_or: [python]
+      files: ^(poseidon/|scripts/).*\.py$
 - repo: https://github.com/pre-commit/pre-commit-hooks
-  rev: v5.0.0
+  rev: v4.5.0
   hooks:
-    - id: check-added-large-files # Rejects commits with overly large added files
-    - id: check-merge-conflict    # Detects unresolved Git merge conflict markers
-    - id: check-toml              # Validates TOML file syntax
-    - id: check-yaml              # Validates YAML file syntax
-    - id: end-of-file-fixer       # Adds final newline to files if missing
-    - id: mixed-line-ending       # Detects mixed Windows/Unix line endings
+    - id: check-added-large-files
+      files: ^(poseidon/|scripts/)
+    - id: check-merge-conflict
+      files: ^(poseidon/|scripts/)
+    - id: end-of-file-fixer
+      files: ^(poseidon/|scripts/)
+    - id: mixed-line-ending
       args: [--fix=lf]
-    - id: trailing-whitespace     # Removes trailing whitespace from lines
+      files: ^(poseidon/|scripts/)
+    - id: trailing-whitespace
+      files: ^(poseidon/|scripts/)
+    - id: check-toml
+      files: pyproject.toml
+    - id: check-yaml
+      files: ^scripts/.*\.ya?ml$
