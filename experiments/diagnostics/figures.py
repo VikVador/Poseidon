@@ -477,7 +477,7 @@ def figure_cases(root: Path, kind: str, level: int = None) -> Iterator[Tuple[str
                 else:
                     text = f"Observations $y_{{{given}}}$" if kind == "real" else f"Observations ${given}$"
                 if kind == "real":
-                    text = f"{np.datetime64(date, 'D').item():%-d %B %Y}\n{text}"
+                    text = f"{np.datetime64(date, 'D').item():%-d %b %Y}\n{text}"
                 rows.append((text, fields))
         groups = [[r, r + 1] for r in range(0, len(rows), 2)]
         scale = list(range(0, len(rows), 1 if kind == "real" else 2))
@@ -765,6 +765,30 @@ def select_profiles(results: Dict[str, np.ndarray], versions: int = 5) -> List[n
     return [np.array([part[(v * len(part)) // count] for part in parts]) for v in range(count)]
 
 
+def place_numbers(points: np.ndarray, reach: float = 0.42) -> np.ndarray:
+    r"""Places a number beside each point of a map, on its side farthest from the other points and numbers.
+
+    Arguments:
+        points: Longitude and latitude of the points (points, 2) [°].
+        reach: Distance between a point and its number [° of longitude].
+
+    Returns:
+        placed: Longitude and latitude of the centre of the numbers (points, 2) [°].
+    """
+    squeeze = np.array([1.0, np.cos(np.deg2rad(points[:, 1].mean()))])
+    angles = np.arange(8) * np.pi / 4
+    sides = reach * np.stack([np.cos(angles), np.sin(angles)], axis=1) * squeeze
+    inside = [LON.min() + 0.2, LAT.min() + 0.2], [LON.max() - 0.2, LAT.max() - 0.2]
+    placed = np.zeros((0, 2))
+    for k, point in enumerate(points):
+        taken = np.concatenate([np.delete(points, k, axis=0), placed])
+        spots = point + sides
+        room = np.linalg.norm((spots[:, None] - taken[None]) / squeeze, axis=-1).min(axis=1)
+        room[((spots < inside[0]) | (spots > inside[1])).any(axis=1)] = -1
+        placed = np.concatenate([placed, spots[[room.argmax()]]])
+    return placed
+
+
 def figure_profiles(root: Path) -> Iterator[Tuple[str, plt.Figure]]:
     r"""Where eight in situ profiles are, then each of them against the posteriors, the prior and the climatology."""
     results, table = load("profiles", root), load_profiles()
@@ -776,10 +800,12 @@ def figure_profiles(root: Path) -> Iterator[Tuple[str, plt.Figure]]:
         where = fig.add_subplot(grid[0, 0], projection=MAP)
         frame(where, left=True, bottom=True)
         first = None
+        numbers = place_numbers(np.stack([table["lon"][index], table["lat"][index]], axis=1))
         for k, p in enumerate(index):
             lon, lat = table["lon"][p], table["lat"][p]
             where.plot(lon, lat, "x", color="black", ms=3.5, mew=0.8, transform=ccrs.PlateCarree())
-            where.text(lon + 0.12, lat + 0.08, str(k + 1), fontsize=6, transform=ccrs.PlateCarree())
+            style = {"ha": "center", "va": "center", "fontsize": 6, "transform": ccrs.PlateCarree()}
+            where.text(*numbers[k], str(k + 1), **style)
 
             ax = fig.add_subplot(grid[1 + k // 4, k % 4], sharex=first, sharey=first)
             ax.set_box_aspect(ASPECT)
